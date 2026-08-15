@@ -58,6 +58,7 @@ it depends on what each era's kernel allows.
 │   └── daynaport.h    # protocol constants + callback-based RX frame parser
 ├── reference/         # protocol documentation (version-independent)
 │   ├── daynaport.md   # DaynaPORT opcode / framing reference
+│   ├── benchmark.md   # USB bridge (chunked) mode benchmark runbook
 │   └── SLINKCMD.TXT   # Dayna's original SCSI/Link command set
 ├── make-release.sh    # package one target into a self-contained tarball
 ├── linux-2.0/         # the Linux 2.0.x driver
