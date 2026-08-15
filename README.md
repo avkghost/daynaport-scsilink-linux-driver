@@ -86,6 +86,14 @@ C89-clean, so the same header compiles under gcc 2.7.x for the 2.0 driver and a
 modern toolchain for later ports; each driver supplies its own per-frame delivery
 callback that hands packets up the era's network stack.
 
+## Branches
+
+`main` is the only maintained branch. The remote `origin/kernel-2.4` is a
+superseded experiment — the 2.4 driver it carried (polling pre-PR #2, no
+USB-bridge chunked support) was merged, extended, and continues on `main`
+(`linux-2.4/`); the old branch is kept for history only and should not be used.
+The remote `origin/multi-kernel` is obsolete.
+
 ## License
 
 GPLv2 — see [`COPYING`](COPYING).
