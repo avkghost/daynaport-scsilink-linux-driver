@@ -61,9 +61,18 @@
 #define SCSILINK_MODULE_DESCRIPTION "DaynaPORT SCSI/Link Ethernet driver"
 #endif
 
+/* The diagnostic build variant (linux-7.0/scsilink_diag.c) defines
+ * SCSILINK_DIAG=1 before #including this file, turning the Dayna trace (debug
+ * bit 2) and the per-command CDB/result trace (bit 4) on unconditionally.  It
+ * is always the same source as the normal module, so the two cannot drift. */
 #ifndef SCSILINK_DIAG
 #define SCSILINK_DIAG 0
 #endif
+
+/* Trace gating: a log point fires when its runtime `debug` bit is set OR the
+ * compile-time diagnostic variant is built.  Bit 1 (per-READ RX stats) stays
+ * runtime-only -- it is a poll-cadence perf knob, not a fault-path trace. */
+#define SCSILINK_TRACE(bits)	((debug & (bits)) || SCSILINK_DIAG)
 
 /* ----------------------------------------------------------------------- *
  *  Tunables / constants
@@ -202,13 +211,24 @@ MODULE_PARM_DESC(tx_burst,
 	"max frames to send before yielding to one RX poll "
 	"(default 16, clamped to [1, 16])");
 
-/* RX diagnostics, off by default; writable at runtime like the cadence knobs.
- * When set, scsilink_rx_poll() logs per-READ yield and rate every 256 READs --
- * the RX bottleneck varies by HBA/CPU and these targets have no profiler, so
- * that line is the field diagnostic. */
+/* Global debug knob, off by default; writable at runtime like the cadence
+ * knobs.  It is a bitmask:
+ *   1 - per-READ RX stats (yield + rate every 256 READs -- the RX bottleneck
+ *       varies by HBA/CPU and these targets have no profiler, so that line is
+ *       the field diagnostic for poll cadence),
+ *   2 - Dayna trace: probe CDB/result lines plus one-shot fault breadcrumbs
+ *       (first transport error, first RX poll / RX parse error / xmit / TX
+ *       timeout after a failed enable, first multi-chunk reassembled frame),
+ *   4 - full per-command CDB/result trace for the DaynaPORT opcodes (every
+ *       READ/WRITE/enable/stats command pair -- noisy, for deep protocol
+ *       capture).
+ * The one-shot latches reset on each probe.  The diagnostic build variant
+ * (scsilink_diag.ko, SCSILINK_DIAG=1) forces bits 2 and 4 on. */
 static int debug = 0;
 module_param(debug, int, 0644);
-MODULE_PARM_DESC(debug, "log per-READ RX stats every 256 reads (default 0=off)");
+MODULE_PARM_DESC(debug,
+	"bitmask: 1=RX read stats, 2=Dayna trace (probe + one-shot fault "
+	"breadcrumbs), 4=per-command CDB/result trace (default 0=off)");
 
 /* ----------------------------------------------------------------------- *
  *  Per-interface state.  Lives in netdev_priv(dev) (allocated by alloc_etherdev).
@@ -226,15 +246,14 @@ struct scsilink {
 	int			rreasm_len;	/* bytes accumulated in rreasm */
 	bool			usb_bridge;	/* behind a USB-SCSI bridge: chunk RX/TX */
 	int			fast_left;	/* fast polls remaining after activity */
-#if SCSILINK_DIAG
 	bool			diag_enable_failed;
 	bool			diag_first_error_logged;
 	bool			diag_first_xmit_logged;
 	bool			diag_first_rx_poll_logged;
 	bool			diag_first_rx_parse_error_logged;
 	bool			diag_first_tx_timeout_logged;
+	bool			diag_first_chunked_logged;
 	u32			diag_enable_result;
-#endif
 };
 
 /* ----------------------------------------------------------------------- *
@@ -250,50 +269,53 @@ struct scsilink {
 static int scsilink_scsi(struct scsilink *dp, const unsigned char *cdb,
 			 blk_opf_t opf, void *buf, unsigned int len)
 {
-	int err;
-#if SCSILINK_DIAG
 	struct device *gendev = &dp->sdev->sdev_gendev;
-	unsigned char op = cdb[0];
+	int err;
 
-	if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
-	    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
-		dev_warn(gendev,
-			 "diag cmd opcode=0x%02x cdb=%02x %02x %02x %02x %02x %02x len=%u opf=0x%x\n",
-			 op, cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], len, opf);
+	if (SCSILINK_TRACE(4)) {
+		unsigned char op = cdb[0];
+
+		if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
+		    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
+			dev_warn(gendev,
+				 "scsilink: cmd opcode=0x%02x cdb=%02x %02x %02x %02x %02x %02x len=%u opf=0x%x\n",
+				 op, cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], len, opf);
+		}
 	}
-#endif
 
 	err = scsi_execute_cmd(dp->sdev, cdb, opf, buf, len,
 			       SCSILINK_TIMEOUT, SCSILINK_RETRIES, NULL);
 
-#if SCSILINK_DIAG
-	if (dp->diag_enable_failed && !dp->diag_first_error_logged && err) {
-		dev_warn(gendev,
-			 "diag first transport error after enable failure opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
-			 op, err, host_byte(err), status_byte(err), len);
-		dp->diag_first_error_logged = true;
+	if (SCSILINK_TRACE(2)) {
+		if (dp->diag_enable_failed && !dp->diag_first_error_logged && err) {
+			dev_warn(gendev,
+				 "scsilink: first transport error after enable failure opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
+				 cdb[0], err, host_byte(err), status_byte(err), len);
+			dp->diag_first_error_logged = true;
+		}
 	}
-	if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
-	    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
-		dev_warn(gendev,
-			 "diag result opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
-			 op, err, host_byte(err), status_byte(err), len);
+	if (SCSILINK_TRACE(4)) {
+		unsigned char op = cdb[0];
+
+		if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
+		    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
+			dev_warn(gendev,
+				 "scsilink: result opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
+				 op, err, host_byte(err), status_byte(err), len);
+		}
 	}
-#endif
 	return err;
 }
 
-#if SCSILINK_DIAG
 static void scsilink_log_result(struct device *gendev, const char *tag, int err)
 {
 	if (!err)
 		return;
 
 	dev_warn(gendev,
-		 "%s raw=0x%x host=0x%x status=0x%x\n",
+		 "scsilink: %s raw=0x%x host=0x%x status=0x%x\n",
 		 tag, err, host_byte(err), status_byte(err));
 }
-#endif
 
 /* ----------------------------------------------------------------------- *
  *  Receive
@@ -323,6 +345,29 @@ static void scsilink_deliver(void *ctx, const unsigned char *frame, int len)
 	netif_rx(skb);
 }
 
+/* Chunk-path diagnostics: a frame that arrived split across multiple READ(6)s
+ * (only possible behind a USB MSC bridge, where each transfer is capped at the
+ * endpoint buffer).  With the Dayna trace active (debug bit 2, or the diag
+ * build), log the first such frame once so a capture can confirm large-frame
+ * reassembly actually happens; with the per-command trace (bit 4), log every
+ * reassembled frame with its chunk count and wire size (including FCS). */
+static void scsilink_trace_chunked(struct scsilink *dp, int chunks, int reasm)
+{
+	if (SCSILINK_TRACE(2)) {
+		if (!dp->diag_first_chunked_logged) {
+			dev_warn(&dp->dev->dev,
+				 "scsilink: first multi-chunk frame: %d READ(6) chunks, %d bytes (incl FCS)\n",
+				 chunks, reasm);
+			dp->diag_first_chunked_logged = true;
+		}
+	}
+	if (SCSILINK_TRACE(4)) {
+		dev_warn(&dp->dev->dev,
+			 "scsilink: frame reassembled from %d READ(6) chunks, %d bytes (incl FCS)\n",
+			 chunks, reasm);
+	}
+}
+
 /*
  * Issue one READ(6) and deliver whatever frames come back.  The DaynaPORT ends
  * the DATA-IN phase early (variable-length responses), which the HBA reports as
@@ -336,11 +381,9 @@ static void scsilink_deliver(void *ctx, const unsigned char *frame, int len)
 static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 {
 	unsigned char cdb[6];
+	struct daynaport_rx_diag rxdiag = { 0 };
 	int errors = 0;
 	int got = 0;
-#if SCSILINK_DIAG
-	struct daynaport_rx_diag rxdiag = { 0 };
-#endif
 
 	*ucast = 0;
 
@@ -358,7 +401,11 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 		 * per READ and splits large frames across several.  Issue back-to-back
 		 * READs, feeding each record to the chunk reassembler, until a frame
 		 * completes or the device returns empty.  A frame spans at most
-		 * ceil(1518/506) = 3 READs, so this cannot spin on the device. */
+		 * ceil(1518/506) = 3 READs, so this cannot spin on the device.  `reasm`
+		 * accumulates each chunk's payload length (read off this response's
+		 * header) so the chunk diagnostic can report the reassembled size. */
+		int chunks = 0, reasm = 0;
+
 		for (;;) {
 			enum daynaport_chunk_rc rc;
 
@@ -367,6 +414,8 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 			scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf,
 				      SCSILINK_RBUF_LEN);
 
+			chunks++;
+			reasm += (dp->rbuf[0] << 8) | dp->rbuf[1];
 			rc = daynaport_rx_chunk(dp->rbuf, SCSILINK_RBUF_LEN,
 						dp->rreasm, SCSILINK_RX_MAXREC,
 						&dp->rreasm_len,
@@ -374,8 +423,11 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 						ucast);
 			if (rc == DAYNAPORT_CHUNK_MORE)
 				continue;	/* next chunk of the same frame */
-			if (rc == DAYNAPORT_CHUNK_DONE)
+			if (rc == DAYNAPORT_CHUNK_DONE) {
 				got++;
+				if (chunks > 1)
+					scsilink_trace_chunked(dp, chunks, reasm);
+			}
 			break;			/* DONE, EMPTY, or ERROR */
 		}
 	} else {
@@ -386,36 +438,32 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 
 		got = daynaport_rx_parse(dp->rbuf, SCSILINK_RBUF_LEN,
 					 scsilink_deliver, dp, &errors, ucast,
-#if SCSILINK_DIAG
-					 &rxdiag
-#else
-					 NULL
-#endif
-					 );
+					 &rxdiag);
 	}
 	dp->dev->stats.rx_errors += errors;
-#if SCSILINK_DIAG
-	if (dp->diag_enable_failed && !dp->diag_first_rx_poll_logged) {
-		dev_warn(&dp->dev->dev,
-			 "diag first RX poll after enable failure got=%d ucast=%d errors=%d depth=%u\n",
-			 got, *ucast, errors, skb_queue_len(&dp->txq));
-		dp->diag_first_rx_poll_logged = true;
-	}
-	if (dp->diag_enable_failed && errors && !dp->diag_first_rx_parse_error_logged) {
-		dev_warn(&dp->dev->dev,
-			 "diag first RX parse error after enable failure off=%d len=%d avail=%d hdr=%02x %02x %02x %02x %02x %02x\n",
-			 rxdiag.bad_off, rxdiag.bad_len, rxdiag.bad_avail,
-			 rxdiag.bad_hdr[0], rxdiag.bad_hdr[1], rxdiag.bad_hdr[2],
-			 rxdiag.bad_hdr[3], rxdiag.bad_hdr[4], rxdiag.bad_hdr[5]);
-		dp->diag_first_rx_parse_error_logged = true;
-	}
-#endif
 
-	/* Optional RX diagnostics (module param `debug`, off by default): per-READ
-	 * yield + rate every 256 READs -- tells arrival-limited (mostly empty reads)
-	 * from host-pull-limited (full batches at a low read rate) on a given HBA/CPU.
+	if (SCSILINK_TRACE(2)) {
+		if (dp->diag_enable_failed && !dp->diag_first_rx_poll_logged) {
+			dev_warn(&dp->dev->dev,
+				 "scsilink: first RX poll after enable failure got=%d ucast=%d errors=%d depth=%u\n",
+				 got, *ucast, errors, skb_queue_len(&dp->txq));
+			dp->diag_first_rx_poll_logged = true;
+		}
+		if (dp->diag_enable_failed && errors && !dp->diag_first_rx_parse_error_logged) {
+			dev_warn(&dp->dev->dev,
+				 "scsilink: first RX parse error after enable failure off=%d len=%d avail=%d hdr=%02x %02x %02x %02x %02x %02x\n",
+				 rxdiag.bad_off, rxdiag.bad_len, rxdiag.bad_avail,
+				 rxdiag.bad_hdr[0], rxdiag.bad_hdr[1], rxdiag.bad_hdr[2],
+				 rxdiag.bad_hdr[3], rxdiag.bad_hdr[4], rxdiag.bad_hdr[5]);
+			dp->diag_first_rx_parse_error_logged = true;
+		}
+	}
+
+	/* Optional RX diagnostics (debug & 1, off by default): per-READ yield +
+	 * rate every 256 READs -- tells arrival-limited (mostly empty reads) from
+	 * host-pull-limited (full batches at a low read rate) on a given HBA/CPU.
 	 * Counters aggregate across all interfaces; fine for one DaynaPORT. */
-	if (debug) {
+	if (debug & 1) {
 		static unsigned long dbg_reads, dbg_empty, dbg_frames, dbg_t0;
 
 		if (dbg_reads == 0)
@@ -460,15 +508,13 @@ static void scsilink_tx_one(struct scsilink *dp, struct sk_buff *skb)
 		dev->stats.tx_errors++;
 		return;
 	}
-#if SCSILINK_DIAG
-	if (dp->diag_enable_failed && !dp->diag_first_xmit_logged) {
+	if ((SCSILINK_TRACE(2)) && dp->diag_enable_failed && !dp->diag_first_xmit_logged) {
 		dev_warn(&dev->dev,
-			 "diag first xmit after enable failure len=%d txq=%u fast_left=%d stopped=%d\n",
+			 "scsilink: first xmit after enable failure len=%d txq=%u fast_left=%d stopped=%d\n",
 			 len, skb_queue_len(&dp->txq), dp->fast_left,
 			 netif_queue_stopped(dev));
 		dp->diag_first_xmit_logged = true;
 	}
-#endif
 	if (len < SCSILINK_MINFRAME) {		/* pad runt frames */
 		memset(dp->tbuf + len, 0, SCSILINK_MINFRAME - len);
 		len = SCSILINK_MINFRAME;
@@ -630,17 +676,15 @@ static netdev_tx_t scsilink_xmit(struct sk_buff *skb, struct net_device *dev)
 
 static void scsilink_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
-#if SCSILINK_DIAG
 	struct scsilink *dp = netdev_priv(dev);
 
-	if (dp->diag_enable_failed && !dp->diag_first_tx_timeout_logged) {
+	if ((SCSILINK_TRACE(2)) && dp->diag_enable_failed && !dp->diag_first_tx_timeout_logged) {
 		dev_warn(&dev->dev,
-			 "diag first TX timeout after enable failure queue=%u txqueue=%u fast_left=%d stopped=%d\n",
+			 "scsilink: first TX timeout after enable failure queue=%u txqueue=%u fast_left=%d stopped=%d\n",
 			 skb_queue_len(&dp->txq), txqueue, dp->fast_left,
 			 netif_queue_stopped(dev));
 		dp->diag_first_tx_timeout_logged = true;
 	}
-#endif
 	netdev_warn(dev, "TX timeout\n");
 	dev->stats.tx_errors++;
 	netif_wake_queue(dev);
@@ -717,15 +761,14 @@ static int scsilink_probe(struct scsi_device *sdev)
 	dp->rreasm_len = 0;
 	skb_queue_head_init(&dp->txq);
 	init_waitqueue_head(&dp->wq);
-#if SCSILINK_DIAG
 	dp->diag_enable_failed = false;
 	dp->diag_first_error_logged = false;
 	dp->diag_first_xmit_logged = false;
 	dp->diag_first_rx_poll_logged = false;
 	dp->diag_first_rx_parse_error_logged = false;
 	dp->diag_first_tx_timeout_logged = false;
+	dp->diag_first_chunked_logged = false;
 	dp->diag_enable_result = 0;
-#endif
 
 	dp->rbuf = kmalloc(SCSILINK_RBUF_LEN, GFP_KERNEL);
 	dp->tbuf = kmalloc(SCSILINK_TBUF_LEN, GFP_KERNEL);
@@ -741,28 +784,26 @@ static int scsilink_probe(struct scsi_device *sdev)
 	/* Bring the adapter up: ENABLE (0x0E), wait the required ~0.5s settle,
 	 * then read the MAC + stats (0x09).  Enable once here, not per open. */
 	daynaport_cdb6(cdb, SCSILINK_CMD_ENABLE, 0, SCSILINK_ENABLE_FLAG);
-#if SCSILINK_DIAG
-	dev_warn(gendev,
-		 "diag enable cdb=%02x %02x %02x %02x %02x %02x\n",
-		 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
-#endif
-	err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, NULL, 0);
-#if SCSILINK_DIAG
-	scsilink_log_result(gendev, "diag enable result", err);
-	dp->diag_enable_result = err;
-#endif
-	if (err) {
-#if SCSILINK_DIAG
-		dp->diag_enable_failed = true;
-#endif
-		dev_warn(gendev, "scsilink: enable failed (0x%x)\n", err);
+	if (SCSILINK_TRACE(2))
 		dev_warn(gendev,
-			 "diag enable failure will keep watching for first transport error and USB reset churn\n");
+			 "scsilink: enable cdb=%02x %02x %02x %02x %02x %02x\n",
+			 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
+	err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, NULL, 0);
+	if (SCSILINK_TRACE(2)) {
+		scsilink_log_result(gendev, "enable result", err);
+		dp->diag_enable_result = err;
+	}
+	if (err) {
+		if (SCSILINK_TRACE(2))
+			dp->diag_enable_failed = true;
+		dev_warn(gendev, "scsilink: enable failed (0x%x)\n", err);
+		if (SCSILINK_TRACE(2))
+			dev_warn(gendev,
+				 "scsilink: keep watching for first transport error and USB reset churn\n");
 		msleep(500);
 		err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, NULL, 0);
-#if SCSILINK_DIAG
-		scsilink_log_result(gendev, "diag enable retry result", err);
-#endif
+		if (SCSILINK_TRACE(2))
+			scsilink_log_result(gendev, "enable retry result", err);
 		if (err) {
 			dev_err(gendev,
 				"scsilink: enable retry failed (0x%x); not registering netdev\n",
@@ -770,33 +811,30 @@ static int scsilink_probe(struct scsi_device *sdev)
 			err = -EIO;
 			goto free_bufs;
 		}
-#if SCSILINK_DIAG
-		dp->diag_enable_failed = false;
-		dev_warn(gendev,
-			 "diag enable retry succeeded; clearing failed-enable latch\n");
-#endif
+		if (SCSILINK_TRACE(2)) {
+			dp->diag_enable_failed = false;
+			dev_warn(gendev,
+				 "scsilink: enable retry succeeded; clearing failed-enable latch\n");
+		}
 	}
 	msleep(500);
 
 	daynaport_cdb6(cdb, SCSILINK_CMD_STATS, SCSILINK_STATS_LEN, 0);
-#if SCSILINK_DIAG
-	dev_warn(gendev,
-		 "diag stats cdb=%02x %02x %02x %02x %02x %02x\n",
-		 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
-#endif
+	if (SCSILINK_TRACE(2))
+		dev_warn(gendev,
+			 "scsilink: stats cdb=%02x %02x %02x %02x %02x %02x\n",
+			 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
 	err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf, SCSILINK_STATS_LEN);
-#if SCSILINK_DIAG
-	scsilink_log_result(gendev, "diag stats result", err);
-#endif
+	if (SCSILINK_TRACE(2))
+		scsilink_log_result(gendev, "stats result", err);
 	if (err) {
 		dev_err(gendev, "scsilink: MAC read failed (0x%x)\n", err);
 		err = -EIO;
 		goto free_bufs;
 	}
 	eth_hw_addr_set(dev, dp->rbuf);		/* first 6 bytes = MAC */
-#if SCSILINK_DIAG
-	dev_info(gendev, "diag stats MAC=%pM\n", dp->rbuf);
-#endif
+	if (SCSILINK_TRACE(2))
+		dev_info(gendev, "scsilink: stats MAC=%pM\n", dp->rbuf);
 
 	err = register_netdev(dev);
 	if (err)

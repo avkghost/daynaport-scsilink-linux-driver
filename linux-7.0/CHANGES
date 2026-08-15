@@ -1,5 +1,20 @@
 DaynaPORT SCSI/Link Linux 7.x driver -- change history
 
+0.3  2026-08-15
+     - Consolidate all driver logging behind the single `debug` module parameter
+       (still runtime-writable): bit 1 = per-READ RX stats, bit 2 = Dayna trace
+       (probe CDB/result/MAC lines, enable-retry lines, and one-shot fault
+       breadcrumbs after a failed enable: first transport error, first RX poll /
+       first RX parse error with the raw bad header, first xmit, first TX
+       timeout, first multi-chunk reassembled frame), bit 4 = per-command
+       CDB/result trace for the DaynaPORT opcodes.
+     - Drop the old diag/fork #ifdef blocks: the code now has a single log path,
+       and scsilink_diag.ko is the same source built with bits 2+4 forced on, so
+       the two cannot drift.
+     - USB bridge (chunked) mode: reassembly trace for frames split across
+       multiple READ(6)s -- logs the first multi-chunk frame with its chunk count
+       and wire size.
+
 0.2  2026-06-16
      - RX: poll continuously while frames are arriving -- the poll loop skips its
        wait and issues the next READ(6) immediately when the previous one

@@ -2,6 +2,16 @@
 *.o
 lib/daynaport_test
 
+# kbuild products (out-of-tree module builds)
+*.ko
+*.ko.cmd
+*.mod
+*.mod.c
+modules.order
+Module.symvers
+.*.cmd
+.*.o.cmd
+
 # release artifacts (built by make-release.sh; published as GitHub release assets)
 scsilink_*.tar.gz
 scsilink_*/

@@ -27,9 +27,9 @@ KDIR=/path/to/linux ./install.sh  # ...or build against another kernel tree
 `MODULE_ALIAS_SCSI_DEVICE(TYPE_PROCESSOR)`, so udev autoloads it when the adapter
 is enumerated.
 
-For capture work, the tree also builds `scsilink_diag.ko`, a diagnostic fork
-that keeps the normal driver path but adds probe-time CDB/result logging around
-the DaynaPORT enable and MAC read sequence. Install it with:
+For capture work, the tree also builds `scsilink_diag.ko` — the *same driver
+source* compiled with the Dayna trace permanently on (bits 2+4, see
+[Diagnostics](#diagnostics)). Install it with:
 
 ```sh
 ./install.sh --diag
@@ -82,15 +82,63 @@ echo 5 > /sys/module/scsilink/parameters/poll0_ms       # live; takes effect nex
 | `fast_hold`  | empty polls to stay at the fast rate before relaxing to idle      |
 | `rx_req_len` | bytes requested per READ; the device may cap or ignore it (2048–16384) |
 | `tx_burst`   | max frames to send before yielding to one RX poll (1–16)         |
-| `debug`      | log per-READ RX stats every 256 reads (0=off, the default)        |
+| `debug`      | trace bitmask: 1=RX read stats, 2=Dayna trace, 4=per-command CDB/result trace (0=off, the default) |
 
 Measured on my AMD A10-7700K test rig: 1 MByte/sec up and down. For this system,
 the defaults are already near-optimal — the knobs are mainly for characterization
 or much slower hosts.
 
-The diagnostic fork leaves the runtime behavior unchanged; it only adds
-probe-time logging so you can correlate a failing `0x0e` enable with the host's
-SCSI result bytes and the later USB reset storm.
+## Diagnostics
+
+The driver's logging is behind one global knob, the `debug` module parameter —
+writable at load and live via `/sys/module/scsilink/parameters/debug`:
+
+| Bits | Meaning                                                                 |
+|------|-------------------------------------------------------------------------|
+| `1`  | per-READ RX stats: yield + rate every 256 READs (poll-cadence field diagnostic) |
+| `2`  | Dayna trace: probe ENABLE/STATS CDB+result+MAC lines, enable-retry lines, and one-shot fault breadcrumbs after a failed `0x0e` enable (first transport error, first RX poll / first RX parse error with the raw bad header, first xmit, first TX timeout, first multi-chunk reassembled frame) |
+| `4`  | full per-command CDB/result trace for the DaynaPORT opcodes 0x08/0x09/0x0A/0x0E — noisy; for deep protocol capture |
+
+```sh
+modprobe scsilink debug=3             # Dayna trace + RX read stats
+echo 2 > /sys/module/scsilink/parameters/debug   # live: Dayna trace only
+```
+
+The one-shot breadcrumbs fire only after a failed enable and reset on each probe,
+so a quiet healthy link logs nothing extra even with `debug=2`.
+
+`scsilink_diag.ko` is the same source built with bits 2+4 forced on — for
+captures where you want the trace without remembering the knob:
+
+```sh
+./scsilink-trace.sh --diag    # loads scsilink_diag.ko (trace forced on)
+./scsilink-trace.sh --normal  # loads scsilink.ko
+```
+
+## USB bridge (chunked) mode
+
+Behind a USB SCSI bridge (usb-storage — e.g. BlueSCSI's DaynaPORT bridge target),
+every SCSI transfer is capped at the bridge's MSC endpoint buffer (512 bytes on
+BlueSCSI), so a full-size Ethernet frame cannot fit in one READ(6)/WRITE(6). The
+driver detects the USB path at probe and switches to a chunked protocol:
+
+- **RX**: the bridge serves one frame record per READ(6) and splits large frames
+  across up to three back-to-back READs, which the driver reassembles. Each
+  record is a 6-byte header — 2-byte payload length (including the trailing
+  4-byte FCS) plus a flag field — with bit `0x20` set on every chunk except the
+  last.
+- **TX**: the driver splits each (padded) frame into chunks of at most 506 bytes,
+  marking every chunk except the last with flag `0x20`; the bridge reassembles
+  and transmits when the flag-clear chunk arrives. A mid-chain failure is
+  aborted with a zero-length WRITE(6).
+- **Native SCSI is unaffected**: a real DaynaPORT, or an emulator behind a PCI
+  SCSI HBA, has no 512-byte transfer cap, so it keeps the classic multi-frame
+  batched protocol — no chunking, no reassembly.
+
+Verify the mode with `debug=2`: the probe line reads
+`DaynaPORT SCSI/Link, MAC ..., USB bridge (chunked RX/TX)`, and the first
+frame larger than 506 bytes logs `first multi-chunk frame: N READ(6) chunks,
+... bytes`.
 
 ## Files
 
