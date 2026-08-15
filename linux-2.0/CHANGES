@@ -1,5 +1,17 @@
 DaynaPORT SCSI/Link Linux 2.0 driver -- change history
 
+0.6  2026-08-15
+      - USB bridge mode (new usb_bridge module parameter, default off): when the
+        DaynaPORT sits behind a USB-SCSI bridge (512-byte endpoint cap, e.g.
+        BlueSCSI's DaynaPORT bridge target), the driver switches to the chunked
+        protocol -- frames are served and sent in <=506-byte pieces flagged in
+        cdb[5], reassembled on RX and split on TX, with a zero-length WRITE
+        aborting the bridge's partial reassembly on a mid-chain failure.
+        Completion-driven on 2.0: the next chunk is issued from the immediate
+        task queue (tx_task) as each WRITE(6) completes, so the chunk chain
+        cannot recurse through scsi_do_cmd; RX stands aside (tx_chain guard)
+        while a chain is in flight.
+
 0.5  2026-06-16
       - RX: poll continuously while frames are arriving -- re-issue the next
         READ(6) immediately (via the immediate task queue) instead of waiting a

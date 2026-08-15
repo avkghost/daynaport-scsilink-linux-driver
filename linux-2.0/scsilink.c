@@ -147,6 +147,17 @@ static int rx_req_len = SCSILINK_RX_REQ;
  * have no profiler -- that one line is the diagnostic. */
 static int debug = 0;
 
+/* USB MSC bridge mode.  Behind a USB-SCSI bridge (usb-storage) every SCSI
+ * transfer is capped at the bridge's endpoint buffer (512 bytes on BlueSCSI),
+ * so a full-size Ethernet frame cannot fit in one READ(6)/WRITE(6).  With this
+ * set (insmod scsilink.o usb_bridge=1), the driver switches to the chunked
+ * protocol: large frames are served and sent in <=506-byte pieces flagged in
+ * cdb[5] (bit 0x20), reassembled on RX and split on TX.  Unlike 7.x there is no
+ * device-model bus tree to detect the USB path in, so this is a bare module
+ * parameter -- set it when the DaynaPORT is behind usb-storage (e.g. BlueSCSI's
+ * DaynaPORT bridge target). */
+static int usb_bridge = 0;
+
 /* ----------------------------------------------------------------------- *
  *  Per-interface state.  Lives in dev->priv (allocated by init_etherdev).
  * ----------------------------------------------------------------------- */
@@ -157,8 +168,17 @@ struct scsilink {
 	struct enet_statistics	stats;
 	struct timer_list	rx_timer;	/* paces RX polling when idle/empty */
 	struct tq_struct	rx_task;	/* immediate-BH re-issue while RX is hot */
+	struct tq_struct	tx_task;	/* immediate-BH continuation of a chunked WRITE */
 	unsigned char		*rbuf;		/* GFP_DMA RX buffer */
 	unsigned char		*tbuf;		/* GFP_DMA TX buffer */
+	unsigned char		*rreasm;	/* RX chunk reassembly buffer (USB bridge) */
+	int			rreasm_len;	/* bytes accumulated in rreasm */
+	int			chunk_more;	/* USB bridge: mid-frame, next READ continues it */
+	int			tx_chain;	/* USB bridge: a WRITE chain is in flight */
+	int			tx_len;		/* USB bridge: staged TX frame length */
+	int			tx_off;		/* USB bridge: bytes of tbuf already WRITE(6)'d */
+	int			tx_chunk_left;	/* USB bridge: WRITEs remaining for staged frame */
+	int			tx_chunk_abort;	/* USB bridge: next WRITE must be zero-length abort */
 	int			running;	/* interface up + polling */
 	int			inited;		/* finish() hardware init done */
 	int			fast_left;	/* fast polls remaining after activity */
@@ -182,6 +202,7 @@ static struct enet_statistics *scsilink_get_stats(struct device *);
 
 static void scsilink_rx_kick(unsigned long);
 static void scsilink_rx_task(void *);
+static void scsilink_tx_chunk_task(void *);
 static void scsilink_recv_done(Scsi_Cmnd *);
 static void scsilink_send_done(Scsi_Cmnd *);
 
@@ -298,19 +319,58 @@ static void scsilink_deliver(void *ctx, const unsigned char *frame, int len)
  * Parse a READ response out of the (pre-zeroed) RX buffer, delivering each frame
  * via scsilink_deliver().  The walk itself -- record framing, the zero-length
  * terminator, why the device's "more" flag is ignored -- lives in the shared
- * daynaport_rx_parse() (daynaport.h).  Returns the TOTAL frame count delivered
- * (nonzero keeps RX polling the next READ back-to-back); the unicast (to-us)
- * count comes back via *ucast, which the fast/idle backoff keys off so
- * broadcast/multicast chatter is delivered but does not pin us in fast-poll.
+ * daynaport_rx_parse() (daynaport.h).  Behind a USB bridge (usb_bridge) the
+ * record is instead fed through daynaport_rx_chunk(), which reassembles one
+ * frame split across back-to-back READs and reports whether the next READ must
+ * continue it (chunk_more).  Returns the TOTAL frame count delivered (nonzero
+ * keeps RX polling the next READ back-to-back); the unicast (to-us) count comes
+ * back via *ucast, which the fast/idle backoff keys off so broadcast/multicast
+ * chatter is delivered but does not pin us in fast-poll.
  */
 static int scsilink_rx(struct scsilink *dp, int *ucast)
 {
+	struct daynaport_rx_diag rxdiag = { 0 };
+	enum daynaport_chunk_rc rc;
 	int errors = 0;
-	int got;
+	int got = 0;
 
 	*ucast = 0;
-	got = daynaport_rx_parse(dp->rbuf, SCSILINK_RBUF_LEN,
-				 scsilink_deliver, dp, &errors, ucast);
+
+	if (usb_bridge) {
+		/* USB MSC bridge: each READ(6) is capped at the bridge's endpoint
+		 * buffer (512 bytes), so the firmware serves one frame record per
+		 * READ and splits large frames across several.  The engine issues
+		 * back-to-back READs (rx_hot / chunk_more) until a frame completes
+		 * or the device returns empty; a frame spans at most
+		 * ceil(1518/506) = 3 READs. */
+		rc = daynaport_rx_chunk(dp->rbuf, SCSILINK_RBUF_LEN,
+					dp->rreasm, SCSILINK_RX_MAXREC,
+					&dp->rreasm_len,
+					scsilink_deliver, dp, &errors, ucast);
+		switch (rc) {
+		case DAYNAPORT_CHUNK_MORE:
+			dp->chunk_more = 1;	/* keep the engine hot for the next chunk */
+			break;
+		case DAYNAPORT_CHUNK_DONE:
+			dp->chunk_more = 0;
+			got = 1;
+			break;
+		case DAYNAPORT_CHUNK_EMPTY:
+			if (dp->chunk_more) {	/* truncated mid-frame: re-sync */
+				errors++;
+				dp->rreasm_len = 0;
+			}
+			dp->chunk_more = 0;
+			break;
+		case DAYNAPORT_CHUNK_ERROR:
+			dp->chunk_more = 0;
+			break;
+		}
+	} else {
+		got = daynaport_rx_parse(dp->rbuf, SCSILINK_RBUF_LEN,
+					 scsilink_deliver, dp, &errors, ucast,
+					 &rxdiag);
+	}
 	dp->stats.rx_errors += errors;
 
 	/* Optional RX diagnostics (module param `debug`, off by default): per-READ
@@ -351,6 +411,16 @@ static void scsilink_rx_kick(unsigned long arg)
 
 	if (!dp->running)
 		return;
+
+	/* While a chunked WRITE chain is in flight (USB bridge), the command block
+	 * is reserved for the chain's continuation, so RX must stand aside.  Keep
+	 * the timer cycling at the fast rate -- polling resumes the moment the
+	 * chain completes. */
+	if (usb_bridge && dp->tx_chain) {
+		dp->rx_timer.expires = jiffies + scsilink_poll0;
+		add_timer(&dp->rx_timer);
+		return;
+	}
 
 	/* request_queueable() requires interrupts off and returns NULL if the
 	 * single command block is busy (e.g. a TX is in flight). */
@@ -397,6 +467,67 @@ static void scsilink_rx_task(void *data)
 	scsilink_rx_kick((unsigned long) data);
 }
 
+/* Issue a single WRITE(6) of a chunked USB-bridge frame (or the zero-length
+ * abort after a mid-chain failure).  SCpnt is the command block the caller
+ * already queueable'd; the chunk starts at tbuf+off.  Only called from
+ * scsilink_xmit (engine context) or scsilink_tx_chunk_task (BH context) --
+ * never from the completion callback itself. */
+static void scsilink_tx_chunk_issue(struct scsilink *dp, Scsi_Cmnd *SCpnt)
+{
+	unsigned char cmd[6];
+	int chunk = 0;
+	int off = 0;
+	unsigned char flag;
+
+	if (!dp->tx_chunk_abort) {
+		int remain = dp->tx_len - dp->tx_off;
+
+		off   = dp->tx_off;
+		chunk = remain > SCSILINK_TX_CHUNK ? SCSILINK_TX_CHUNK : remain;
+		flag  = (chunk < remain) ? SCSILINK_TX_CHUNK_FLAG : SCSILINK_SEND_FLAG;
+		dp->tx_off += chunk;
+		dp->tx_chunk_left--;
+	} else {
+		flag = SCSILINK_SEND_FLAG;	/* zero-length WRITE: drop partial */
+		dp->tx_chunk_left = 0;
+	}
+
+	SCpnt->cmd_len = 0;
+	daynaport_cdb6(cmd, SCSILINK_CMD_SEND, chunk, flag);
+	dp->dev->trans_start = jiffies;
+	scsi_do_cmd(SCpnt, cmd, dp->tbuf + off, chunk, scsilink_send_done,
+		    SCSILINK_TIMEOUT, SCSILINK_RETRIES);
+}
+
+/* Immediate-queue task: continue a chunked WRITE off the completion path.
+ * send_done releases the command block, then this BH grabs a fresh one and
+ * issues the next chunk (or the abort).  Like rx_task, it is a safe place to
+ * call scsi_do_cmd() -- the next command is never issued from the completion
+ * callback itself.  RX is guarded out while tx_chain is set, so the block is
+ * free; a NULL here is transient and we simply retry. */
+static void scsilink_tx_chunk_task(void *data)
+{
+	struct scsilink *dp = (struct scsilink *) data;
+	Scsi_Cmnd *SCpnt;
+	unsigned long flags;
+
+	if (!dp->running || !dp->tx_chain)
+		return;
+
+	save_flags(flags);
+	cli();
+	SCpnt = request_queueable(NULL, dp->sdev);
+	restore_flags(flags);
+
+	if (SCpnt == NULL) {
+		queue_task(&dp->tx_task, &tq_immediate);
+		mark_bh(IMMEDIATE_BH);
+		return;
+	}
+
+	scsilink_tx_chunk_issue(dp, SCpnt);
+}
+
 /* READ(6) completion - interrupt context.  Deliver packets, then re-issue. */
 static void scsilink_recv_done(Scsi_Cmnd *SCpnt)
 {
@@ -434,7 +565,10 @@ static void scsilink_recv_done(Scsi_Cmnd *SCpnt)
 	 *   got == 0 nothing waiting -- relax to the timer at the fast/idle cadence.
 	 */
 	fast = daynaport_poll_fast(ucast, &dp->fast_left, fast_hold);
-	if (got > 0) {
+	/* got > 0 keeps polling back-to-back; a pending USB-bridge chunk
+	 * (chunk_more) is equally hot -- the next READ completes the frame, so it
+	 * must not wait on a poll timer. */
+	if (got > 0 || dp->chunk_more) {
 		queue_task(&dp->rx_task, &tq_immediate);
 		mark_bh(IMMEDIATE_BH);
 	} else {
@@ -469,6 +603,12 @@ static int scsilink_xmit(struct sk_buff *skb, struct device *dev)
 
 	save_flags(flags);
 	cli();
+	/* USB bridge: don't cut into a mid-frame RX reassembly or an in-flight
+	 * WRITE chain -- let the chunk/chain finish; the stack will retry. */
+	if (usb_bridge && (dp->chunk_more || dp->tx_chain)) {
+		restore_flags(flags);
+		return 1;
+	}
 	SCpnt = request_queueable(NULL, dp->sdev);
 	if (SCpnt == NULL) {			/* block busy (RX in flight) */
 		restore_flags(flags);
@@ -486,12 +626,28 @@ static int scsilink_xmit(struct sk_buff *skb, struct device *dev)
 		len = SCSILINK_MINFRAME;
 	}
 
-	SCpnt->cmd_len = 0;
-	daynaport_cdb6(cmd, SCSILINK_CMD_SEND, len, SCSILINK_SEND_FLAG);
-
-	dev->trans_start = jiffies;
-	scsi_do_cmd(SCpnt, cmd, dp->tbuf, len, scsilink_send_done,
-		    SCSILINK_TIMEOUT, SCSILINK_RETRIES);
+	if (!usb_bridge) {
+		SCpnt->cmd_len = 0;
+		daynaport_cdb6(cmd, SCSILINK_CMD_SEND, len, SCSILINK_SEND_FLAG);
+		dev->trans_start = jiffies;
+		scsi_do_cmd(SCpnt, cmd, dp->tbuf, len, scsilink_send_done,
+			    SCSILINK_TIMEOUT, SCSILINK_RETRIES);
+	} else {
+		/* USB MSC bridge: each WRITE(6) is capped at the bridge's endpoint
+		 * buffer (512 bytes), so split the (padded) frame into chunks.
+		 * Every chunk except the last carries SCSILINK_TX_CHUNK_FLAG in
+		 * cdb[5]; the bridge reassembles and transmits when the flag-clear
+		 * chunk arrives.  Issue the first chunk now; the rest follow from
+		 * scsilink_tx_chunk_task as each completes.  On a mid-chain failure
+		 * the bridge is told to drop its partial reassembly with a
+		 * zero-length WRITE(6). */
+		dp->tx_len         = len;
+		dp->tx_off         = 0;
+		dp->tx_chunk_abort = 0;
+		dp->tx_chunk_left  = (len + SCSILINK_TX_CHUNK - 1) / SCSILINK_TX_CHUNK;
+		dp->tx_chain       = 1;
+		scsilink_tx_chunk_issue(dp, SCpnt);
+	}
 
 	dev_kfree_skb(skb, FREE_WRITE);
 	return 0;
@@ -502,11 +658,34 @@ static void scsilink_send_done(Scsi_Cmnd *SCpnt)
 {
 	struct scsilink *dp = scsilink_find(SCpnt->device);
 
+	if (dp != NULL && usb_bridge && dp->tx_chain &&
+	    dp->tx_chunk_left > 0 && !dp->tx_chunk_abort) {
+		/* Mid-chain WRITE(6) of a chunked frame: continue with the next
+		 * chunk -- or flag a zero-length abort if this one failed.  The
+		 * next command is deferred to a bottom half (never issued from
+		 * this completion callback); the block stays claimed for the
+		 * whole chain (dev->tbusy remains set). */
+		if (host_byte(SCpnt->result) != DID_OK) {
+			dp->stats.tx_errors++;
+			dp->tx_chunk_abort = 1;
+		}
+		SCpnt->request.rq_status = RQ_INACTIVE;
+		wake_up(&SCpnt->device->device_wait);
+		queue_task(&dp->tx_task, &tq_immediate);
+		mark_bh(IMMEDIATE_BH);
+		return;
+	}
+
 	if (dp != NULL) {
-		if (host_byte(SCpnt->result) == DID_OK)
+		/* Chain complete: the final chunk, a classic single WRITE, or the
+		 * abort WRITE after a mid-chain failure. */
+		if (dp->tx_chunk_abort)
+			dp->tx_chunk_abort = 0;	/* the abort itself is not a frame */
+		else if (host_byte(SCpnt->result) == DID_OK)
 			dp->stats.tx_packets++;
 		else
 			dp->stats.tx_errors++;
+		dp->tx_chain = 0;
 		dp->dev->tbusy = 0;
 		mark_bh(NET_BH);
 	}
@@ -527,6 +706,12 @@ static int scsilink_open(struct device *dev)
 	dev->tbusy      = 0;
 	dev->interrupt  = 0;
 	dev->start      = 1;
+
+	dp->chunk_more    = 0;		/* USB bridge chunk state: start clean */
+	dp->rreasm_len    = 0;
+	dp->tx_chain      = 0;
+	dp->tx_chunk_left = 0;
+	dp->tx_chunk_abort = 0;
 
 	dp->rx_timer.expires = jiffies + scsilink_poll;
 	add_timer(&dp->rx_timer);
@@ -603,11 +788,13 @@ static int scsilink_attach(Scsi_Device *sd)
 	dp->dev  = dev;
 	dp->sdev = sd;
 
-	dp->rbuf = kmalloc(SCSILINK_RBUF_LEN, GFP_ATOMIC | GFP_DMA);
-	dp->tbuf = kmalloc(SCSILINK_TBUF_LEN, GFP_ATOMIC | GFP_DMA);
-	if (dp->rbuf == NULL || dp->tbuf == NULL) {
-		if (dp->rbuf) kfree(dp->rbuf);
-		if (dp->tbuf) kfree(dp->tbuf);
+	dp->rbuf   = kmalloc(SCSILINK_RBUF_LEN, GFP_ATOMIC | GFP_DMA);
+	dp->tbuf   = kmalloc(SCSILINK_TBUF_LEN, GFP_ATOMIC | GFP_DMA);
+	dp->rreasm = kmalloc(SCSILINK_RX_MAXREC, GFP_ATOMIC | GFP_DMA);
+	if (dp->rbuf == NULL || dp->tbuf == NULL || dp->rreasm == NULL) {
+		if (dp->rbuf)   kfree(dp->rbuf);
+		if (dp->tbuf)   kfree(dp->tbuf);
+		if (dp->rreasm) kfree(dp->rreasm);
 		/* dev leaks back to the net layer; acceptable on OOM at attach */
 		sd->attached--;
 		return 1;
@@ -623,6 +810,8 @@ static int scsilink_attach(Scsi_Device *sd)
 	init_timer(&dp->rx_timer);
 	dp->rx_task.routine   = scsilink_rx_task;	/* sync/next zeroed by memset above */
 	dp->rx_task.data      = dp;
+	dp->tx_task.routine   = scsilink_tx_chunk_task;	/* chunked WRITE continuation */
+	dp->tx_task.data      = dp;
 
 	scsilink_devs[i] = dp;
 	scsilink_template.nr_dev++;
@@ -671,6 +860,10 @@ static void scsilink_finish(void)
 		       dp->dev->dev_addr[0], dp->dev->dev_addr[1],
 		       dp->dev->dev_addr[2], dp->dev->dev_addr[3],
 		       dp->dev->dev_addr[4], dp->dev->dev_addr[5]);
+		if (usb_bridge)
+			printk("scsilink: %s: USB bridge mode "
+			       "(chunked RX/TX, %d-byte endpoint cap)\n",
+			       dp->dev->name, SCSILINK_TX_CHUNK);
 	}
 }
 
@@ -686,8 +879,9 @@ static void scsilink_detach(Scsi_Device *sd)
 		dp->running = 0;
 		del_timer(&dp->rx_timer);
 		unregister_netdev(dp->dev);	/* remove from dev_base */
-		if (dp->rbuf) kfree(dp->rbuf);
-		if (dp->tbuf) kfree(dp->tbuf);
+		if (dp->rbuf)   kfree(dp->rbuf);
+		if (dp->tbuf)   kfree(dp->tbuf);
+		if (dp->rreasm) kfree(dp->rreasm);
 		/*
 		 * XXX We intentionally do NOT kfree(dp->dev): init_etherdev()
 		 * may hand back a static device from Space.c (and embeds priv,
@@ -728,9 +922,9 @@ int init_module(void)
 	}
 
 	printk("scsilink: poll_ms=%d (%d ticks), poll0_ms=%d (%d ticks), "
-	       "fast_hold=%d, rx_req_len=%d (HZ=%d)\n",
+	       "fast_hold=%d, rx_req_len=%d, usb_bridge=%d (HZ=%d)\n",
 	       poll_ms, scsilink_poll, poll0_ms, scsilink_poll0,
-	       fast_hold, rx_req_len, HZ);
+	       fast_hold, rx_req_len, usb_bridge, HZ);
 
 	scsilink_template.usage_count = &mod_use_count_;
 	return scsi_register_module(MODULE_SCSI_DEV, &scsilink_template);

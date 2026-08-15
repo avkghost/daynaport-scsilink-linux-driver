@@ -40,7 +40,7 @@ On 2.0 they are set at load time only — module parameters are not writable at
 runtime:
 
 ```sh
-insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096   # defaults shown
+insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 usb_bridge=0   # defaults shown
 ```
 
 | Param        | Meaning                                                          |
@@ -49,7 +49,18 @@ insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096   # defaul
 | `poll0_ms`   | fast interval — between empty READs during the post-activity hold (ms) |
 | `fast_hold`  | empty polls to stay at the fast rate before relaxing to idle      |
 | `rx_req_len` | bytes requested per READ; the device may cap or ignore it (2048–16384) |
+| `usb_bridge` | USB MSC bridge mode: chunked RX/TX for a 512-byte endpoint cap (0=off, the default) |
 | `debug`      | log per-READ RX stats every 256 reads (0=off, the default)        |
+
+**USB bridge mode (`usb_bridge=1`).** A USB-SCSI bridge (e.g. usb-storage
+behind BlueSCSI's DaynaPORT bridge target) caps every SCSI transfer at its
+endpoint buffer — 512 bytes on BlueSCSI — so a full-size Ethernet frame cannot
+fit in one READ/WRITE. With `usb_bridge=1` the driver switches to the chunked
+protocol: large frames are served and sent in ≤506-byte pieces (flagged in
+`cdb[5]`, bit 0x20), reassembled on RX and split on TX, with a zero-length WRITE
+aborting the bridge's partial reassembly on a mid-chain failure. Unlike the 7.x
+build there is no device-model bus tree to auto-detect the USB path, so this is
+a load-time parameter; the interface logs `USB bridge mode` on init when set.
 
 Measured on my 486SLC @ 33 MHz test rig: about 250 kBytes/s down, 330 kBytes/s up.
 Receive is slower because it has to poll while transmit does not (see

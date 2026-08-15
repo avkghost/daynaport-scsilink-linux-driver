@@ -44,7 +44,7 @@ On 2.4 they are set at load time only — module parameters are not writable at
 runtime:
 
 ```sh
-insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 tx_burst=16   # defaults shown
+insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 tx_burst=16 usb_bridge=0   # defaults shown
 ```
 
 | Param        | Meaning                                                          |
@@ -54,7 +54,18 @@ insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 tx_burst=1
 | `fast_hold`  | empty polls to stay at the fast rate before relaxing to idle      |
 | `rx_req_len` | bytes requested per READ; the device may cap or ignore it (2048–16384) |
 | `tx_burst`   | max frames to send before yielding to one RX poll (1–16)         |
+| `usb_bridge` | USB MSC bridge mode: chunked RX/TX for a 512-byte endpoint cap (0=off, the default) |
 | `debug`      | log per-READ RX stats every 256 reads (0=off, the default)        |
+
+**USB bridge mode (`usb_bridge=1`).** A USB-SCSI bridge (e.g. usb-storage
+behind BlueSCSI's DaynaPORT bridge target) caps every SCSI transfer at its
+endpoint buffer — 512 bytes on BlueSCSI — so a full-size Ethernet frame cannot
+fit in one READ/WRITE. With `usb_bridge=1` the driver switches to the chunked
+protocol: large frames are served and sent in ≤506-byte pieces (flagged in
+`cdb[5]`, bit 0x20), reassembled on RX and split on TX, with a zero-length WRITE
+aborting the bridge's partial reassembly on a mid-chain failure. Unlike the 7.x
+build there is no device-model bus tree to auto-detect the USB path, so this is
+a load-time parameter; the interface logs `USB bridge mode` on init when set.
 
 Measured on my Pentium III test rig: 1 MByte/sec up and down. For this system,
 the defaults are already near-optimal — the knobs are mainly for characterization
