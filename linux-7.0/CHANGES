@@ -1,5 +1,13 @@
 DaynaPORT SCSI/Link Linux 7.x driver -- change history
 
+0.4  2026-08-15
+     - USB bridge mode: skip the RX poll's interval sleep while the fast/idle
+       backoff holds the fast rate.  Behind the bridge the device serves one
+       record per READ, so the per-empty-READ poll0_ms sleep between frames was
+       the throughput ceiling (~0.5 Mbit/s); now an inter-frame gap costs one
+       synchronous READ (bounded by fast_hold) and the loop relaxes to the idle
+       interval once the link goes quiet.
+
 0.3  2026-08-15
      - Consolidate all driver logging behind the single `debug` module parameter
        (still runtime-writable): bit 1 = per-READ RX stats, bit 2 = Dayna trace

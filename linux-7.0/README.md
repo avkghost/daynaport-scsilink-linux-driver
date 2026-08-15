@@ -135,6 +135,12 @@ driver detects the USB path at probe and switches to a chunked protocol:
   SCSI HBA, has no 512-byte transfer cap, so it keeps the classic multi-frame
   batched protocol — no chunking, no reassembly.
 
+Behind the bridge the RX poll skips its interval sleep entirely while the
+fast/idle backoff holds the fast rate (at most `fast_hold` polls after the last
+to-us frame), so inter-frame gaps cost one synchronous READ instead of a
+`poll0_ms` sleep — the difference between ~0.5 Mbit/s and SCSI-bound throughput.
+The loop relaxes back to the idle interval (`poll_ms`) once the link goes quiet.
+
 Verify the mode with `debug=2`: the probe line reads
 `DaynaPORT SCSI/Link, MAC ..., USB bridge (chunked RX/TX)`, and the first
 frame larger than 506 bytes logs `first multi-chunk frame: N READ(6) chunks,

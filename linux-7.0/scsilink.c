@@ -585,8 +585,17 @@ static int scsilink_poll_thread(void *arg)
 		 * queued, and the synchronous READ itself paces us, so we drain at bus
 		 * speed instead of one batch per poll interval; we sleep only once a
 		 * READ comes back empty.  The cadence knobs are read live here, so
-		 * runtime sysfs writes take effect on the next sleep without a reload. */
-		if (!rx_hot) {
+		 * runtime sysfs writes take effect on the next sleep without a reload.
+		 *
+		 * Behind a USB bridge the device serves one record per READ and the
+		 * inter-frame gaps are small, so the fast-poll sleep (20 ms at default
+		 * poll0_ms) between frames is the throughput ceiling.  While the
+		 * fast/idle backoff holds us fast (fast_left > 0, so at most fast_hold
+		 * polls after the last unicast), skip the sleep entirely: the
+		 * synchronous READ blocks until the device has a record ready, and the
+		 * hold counter relaxes us back to the idle interval once the link goes
+		 * quiet. */
+		if (!rx_hot && !(dp->usb_bridge && fast)) {
 			int ms = fast ? poll0_ms : poll_ms;
 			unsigned long to = max_t(unsigned long, msecs_to_jiffies(ms), 1);
 
