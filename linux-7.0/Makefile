@@ -14,6 +14,7 @@
 # pulls it in with #include "daynaport.h".
 
 obj-m += scsilink.o
+obj-m += scsilink_diag.o
 ccflags-y += -I$(src)/../lib
 
 # Where the configured kernel build tree lives.  The 2.4+ convention is the

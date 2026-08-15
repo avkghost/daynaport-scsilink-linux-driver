@@ -27,6 +27,17 @@ KDIR=/path/to/linux ./install.sh  # ...or build against another kernel tree
 `MODULE_ALIAS_SCSI_DEVICE(TYPE_PROCESSOR)`, so udev autoloads it when the adapter
 is enumerated.
 
+For capture work, the tree also builds `scsilink_diag.ko`, a diagnostic fork
+that keeps the normal driver path but adds probe-time CDB/result logging around
+the DaynaPORT enable and MAC read sequence. Install it with:
+
+```sh
+./install.sh --diag
+```
+
+That writes `/etc/modules-load.d/scsilink_diag.conf` so the diagnostic module
+loads at boot instead of the normal one.
+
 Or run the steps by hand:
 
 ```sh
@@ -37,6 +48,13 @@ modprobe scsilink     # load now
 ```
 
 Then bring the interface up as you would any NIC.
+
+For a light wrapper that loads either variant and leaves the tracing to your
+usual `dmesg`/`journalctl` capture, use:
+
+```sh
+./scsilink-trace.sh --diag   # or --normal
+```
 
 > **Secure Boot:** `make install` tries to sign the module with the kernel's
 > signing key, which the distro `kernel-devel` package does not ship — so you'll
@@ -69,6 +87,10 @@ echo 5 > /sys/module/scsilink/parameters/poll0_ms       # live; takes effect nex
 Measured on my AMD A10-7700K test rig: 1 MByte/sec up and down. For this system,
 the defaults are already near-optimal — the knobs are mainly for characterization
 or much slower hosts.
+
+The diagnostic fork leaves the runtime behavior unchanged; it only adds
+probe-time logging so you can correlate a failing `0x0e` enable with the host's
+SCSI result bytes and the later USB reset storm.
 
 ## Files
 

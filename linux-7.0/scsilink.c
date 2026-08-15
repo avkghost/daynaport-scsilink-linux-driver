@@ -53,6 +53,18 @@
 
 #include "daynaport.h"			/* shared DaynaPORT protocol defs + RX parser */
 
+#ifndef SCSILINK_MODULE_NAME
+#define SCSILINK_MODULE_NAME "scsilink"
+#endif
+
+#ifndef SCSILINK_MODULE_DESCRIPTION
+#define SCSILINK_MODULE_DESCRIPTION "DaynaPORT SCSI/Link Ethernet driver"
+#endif
+
+#ifndef SCSILINK_DIAG
+#define SCSILINK_DIAG 0
+#endif
+
 /* ----------------------------------------------------------------------- *
  *  Tunables / constants
  *
@@ -210,7 +222,19 @@ struct scsilink {
 	struct sk_buff_head	txq;		/* frames queued by ndo_start_xmit */
 	u8			*rbuf;		/* RX transfer buffer */
 	u8			*tbuf;		/* TX transfer buffer */
+	u8			*rreasm;	/* RX chunk reassembly buffer (USB bridge) */
+	int			rreasm_len;	/* bytes accumulated in rreasm */
+	bool			usb_bridge;	/* behind a USB-SCSI bridge: chunk RX/TX */
 	int			fast_left;	/* fast polls remaining after activity */
+#if SCSILINK_DIAG
+	bool			diag_enable_failed;
+	bool			diag_first_error_logged;
+	bool			diag_first_xmit_logged;
+	bool			diag_first_rx_poll_logged;
+	bool			diag_first_rx_parse_error_logged;
+	bool			diag_first_tx_timeout_logged;
+	u32			diag_enable_result;
+#endif
 };
 
 /* ----------------------------------------------------------------------- *
@@ -226,9 +250,50 @@ struct scsilink {
 static int scsilink_scsi(struct scsilink *dp, const unsigned char *cdb,
 			 blk_opf_t opf, void *buf, unsigned int len)
 {
-	return scsi_execute_cmd(dp->sdev, cdb, opf, buf, len,
-				SCSILINK_TIMEOUT, SCSILINK_RETRIES, NULL);
+	int err;
+#if SCSILINK_DIAG
+	struct device *gendev = &dp->sdev->sdev_gendev;
+	unsigned char op = cdb[0];
+
+	if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
+	    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
+		dev_warn(gendev,
+			 "diag cmd opcode=0x%02x cdb=%02x %02x %02x %02x %02x %02x len=%u opf=0x%x\n",
+			 op, cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], len, opf);
+	}
+#endif
+
+	err = scsi_execute_cmd(dp->sdev, cdb, opf, buf, len,
+			       SCSILINK_TIMEOUT, SCSILINK_RETRIES, NULL);
+
+#if SCSILINK_DIAG
+	if (dp->diag_enable_failed && !dp->diag_first_error_logged && err) {
+		dev_warn(gendev,
+			 "diag first transport error after enable failure opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
+			 op, err, host_byte(err), status_byte(err), len);
+		dp->diag_first_error_logged = true;
+	}
+	if (op == SCSILINK_CMD_ENABLE || op == SCSILINK_CMD_STATS ||
+	    op == SCSILINK_CMD_RECV || op == SCSILINK_CMD_SEND) {
+		dev_warn(gendev,
+			 "diag result opcode=0x%02x raw=0x%x host=0x%x status=0x%x len=%u\n",
+			 op, err, host_byte(err), status_byte(err), len);
+	}
+#endif
+	return err;
 }
+
+#if SCSILINK_DIAG
+static void scsilink_log_result(struct device *gendev, const char *tag, int err)
+{
+	if (!err)
+		return;
+
+	dev_warn(gendev,
+		 "%s raw=0x%x host=0x%x status=0x%x\n",
+		 tag, err, host_byte(err), status_byte(err));
+}
+#endif
 
 /* ----------------------------------------------------------------------- *
  *  Receive
@@ -272,25 +337,79 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 {
 	unsigned char cdb[6];
 	int errors = 0;
-	int got;
+	int got = 0;
+#if SCSILINK_DIAG
+	struct daynaport_rx_diag rxdiag = { 0 };
+#endif
 
 	*ucast = 0;
 
 	/* Pre-zero the whole buffer so the bytes just past the device's data read
-	 * back as a zero-length header -- which is how daynaport_rx_parse() knows
-	 * to stop.  Zero the ENTIRE buffer, not just the requested length: the buffer
-	 * is sized for a worst-case batch and we rely on the cleared terminator
-	 * landing after whatever arrives, so a short pre-zero could leave stale bytes
-	 * that parse as a bogus record. */
+	 * back as a zero-length header -- which is how the parsers know to stop.
+	 * Zero the ENTIRE buffer, not just the requested length: the buffer is sized
+	 * for a worst-case response and we rely on the cleared terminator landing
+	 * after whatever arrives, so a short pre-zero could leave stale bytes that
+	 * parse as a bogus record. */
 	memset(dp->rbuf, 0, SCSILINK_RBUF_LEN);
 
-	daynaport_cdb6(cdb, SCSILINK_CMD_RECV, rx_req_len, SCSILINK_RECV_FLAG);
+	if (dp->usb_bridge) {
+		/* USB MSC bridge: each READ(6) is capped at the bridge's endpoint
+		 * buffer (512 bytes), so the firmware serves exactly one frame record
+		 * per READ and splits large frames across several.  Issue back-to-back
+		 * READs, feeding each record to the chunk reassembler, until a frame
+		 * completes or the device returns empty.  A frame spans at most
+		 * ceil(1518/506) = 3 READs, so this cannot spin on the device. */
+		for (;;) {
+			enum daynaport_chunk_rc rc;
 
-	scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf, SCSILINK_RBUF_LEN);
+			daynaport_cdb6(cdb, SCSILINK_CMD_RECV, rx_req_len,
+				       SCSILINK_RECV_FLAG);
+			scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf,
+				      SCSILINK_RBUF_LEN);
 
-	got = daynaport_rx_parse(dp->rbuf, SCSILINK_RBUF_LEN,
-				 scsilink_deliver, dp, &errors, ucast);
+			rc = daynaport_rx_chunk(dp->rbuf, SCSILINK_RBUF_LEN,
+						dp->rreasm, SCSILINK_RX_MAXREC,
+						&dp->rreasm_len,
+						scsilink_deliver, dp, &errors,
+						ucast);
+			if (rc == DAYNAPORT_CHUNK_MORE)
+				continue;	/* next chunk of the same frame */
+			if (rc == DAYNAPORT_CHUNK_DONE)
+				got++;
+			break;			/* DONE, EMPTY, or ERROR */
+		}
+	} else {
+		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, rx_req_len,
+			       SCSILINK_RECV_FLAG);
+		scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf,
+			      SCSILINK_RBUF_LEN);
+
+		got = daynaport_rx_parse(dp->rbuf, SCSILINK_RBUF_LEN,
+					 scsilink_deliver, dp, &errors, ucast,
+#if SCSILINK_DIAG
+					 &rxdiag
+#else
+					 NULL
+#endif
+					 );
+	}
 	dp->dev->stats.rx_errors += errors;
+#if SCSILINK_DIAG
+	if (dp->diag_enable_failed && !dp->diag_first_rx_poll_logged) {
+		dev_warn(&dp->dev->dev,
+			 "diag first RX poll after enable failure got=%d ucast=%d errors=%d depth=%u\n",
+			 got, *ucast, errors, skb_queue_len(&dp->txq));
+		dp->diag_first_rx_poll_logged = true;
+	}
+	if (dp->diag_enable_failed && errors && !dp->diag_first_rx_parse_error_logged) {
+		dev_warn(&dp->dev->dev,
+			 "diag first RX parse error after enable failure off=%d len=%d avail=%d hdr=%02x %02x %02x %02x %02x %02x\n",
+			 rxdiag.bad_off, rxdiag.bad_len, rxdiag.bad_avail,
+			 rxdiag.bad_hdr[0], rxdiag.bad_hdr[1], rxdiag.bad_hdr[2],
+			 rxdiag.bad_hdr[3], rxdiag.bad_hdr[4], rxdiag.bad_hdr[5]);
+		dp->diag_first_rx_parse_error_logged = true;
+	}
+#endif
 
 	/* Optional RX diagnostics (module param `debug`, off by default): per-READ
 	 * yield + rate every 256 READs -- tells arrival-limited (mostly empty reads)
@@ -332,6 +451,8 @@ static void scsilink_tx_one(struct scsilink *dp, struct sk_buff *skb)
 	struct net_device *dev = dp->dev;
 	unsigned char cdb[6];
 	int len = skb->len;
+	int orig;
+	int off = 0;
 
 	if (len > SCSILINK_MAXFRAME)
 		len = SCSILINK_MAXFRAME;
@@ -339,19 +460,62 @@ static void scsilink_tx_one(struct scsilink *dp, struct sk_buff *skb)
 		dev->stats.tx_errors++;
 		return;
 	}
+#if SCSILINK_DIAG
+	if (dp->diag_enable_failed && !dp->diag_first_xmit_logged) {
+		dev_warn(&dev->dev,
+			 "diag first xmit after enable failure len=%d txq=%u fast_left=%d stopped=%d\n",
+			 len, skb_queue_len(&dp->txq), dp->fast_left,
+			 netif_queue_stopped(dev));
+		dp->diag_first_xmit_logged = true;
+	}
+#endif
 	if (len < SCSILINK_MINFRAME) {		/* pad runt frames */
 		memset(dp->tbuf + len, 0, SCSILINK_MINFRAME - len);
 		len = SCSILINK_MINFRAME;
 	}
+	orig = len;
 
-	daynaport_cdb6(cdb, SCSILINK_CMD_SEND, len, SCSILINK_SEND_FLAG);
+	if (!dp->usb_bridge) {
+		daynaport_cdb6(cdb, SCSILINK_CMD_SEND, len, SCSILINK_SEND_FLAG);
 
-	if (scsilink_scsi(dp, cdb, REQ_OP_DRV_OUT, dp->tbuf, len)) {
-		dev->stats.tx_errors++;
+		if (scsilink_scsi(dp, cdb, REQ_OP_DRV_OUT, dp->tbuf, len)) {
+			dev->stats.tx_errors++;
+			return;
+		}
 	} else {
-		dev->stats.tx_packets++;
-		dev->stats.tx_bytes += len;
+		/* USB MSC bridge: each WRITE(6) is capped at the bridge's endpoint
+		 * buffer (512 bytes), so split the (padded) frame into chunks.  Every
+		 * chunk except the last carries SCSILINK_TX_CHUNK_FLAG in cdb[5]; the
+		 * bridge reassembles and transmits when the flag-clear chunk arrives.
+		 * On a mid-chain failure, send a zero-length WRITE(6) to make the
+		 * bridge drop its partial reassembly (see bridge_network_write). */
+		while (len > 0) {
+			int chunk = len;
+			unsigned char flag;
+
+			if (chunk > SCSILINK_TX_CHUNK)
+				chunk = SCSILINK_TX_CHUNK;
+			flag = (chunk < len) ? SCSILINK_TX_CHUNK_FLAG
+					     : SCSILINK_SEND_FLAG;
+
+			daynaport_cdb6(cdb, SCSILINK_CMD_SEND, chunk, flag);
+			if (scsilink_scsi(dp, cdb, REQ_OP_DRV_OUT,
+					  dp->tbuf + off, chunk)) {
+				dev->stats.tx_errors++;
+				if (flag == SCSILINK_TX_CHUNK_FLAG) {
+					daynaport_cdb6(cdb, SCSILINK_CMD_SEND,
+						       0, SCSILINK_SEND_FLAG);
+					scsilink_scsi(dp, cdb, REQ_OP_DRV_IN,
+						      NULL, 0); /* abort */
+				}
+				return;
+			}
+			off += chunk;
+			len -= chunk;
+		}
 	}
+	dev->stats.tx_packets++;
+	dev->stats.tx_bytes += orig;
 }
 
 /* ----------------------------------------------------------------------- *
@@ -423,6 +587,7 @@ static int scsilink_open(struct net_device *dev)
 	struct scsilink *dp = netdev_priv(dev);
 
 	dp->fast_left = 0;
+	dp->rreasm_len = 0;		/* the firmware resets its chunk state on ENABLE */
 	dp->poll_task = kthread_run(scsilink_poll_thread, dp, "scsilink/%s",
 				    dev->name);
 	if (IS_ERR(dp->poll_task)) {
@@ -465,6 +630,17 @@ static netdev_tx_t scsilink_xmit(struct sk_buff *skb, struct net_device *dev)
 
 static void scsilink_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
+#if SCSILINK_DIAG
+	struct scsilink *dp = netdev_priv(dev);
+
+	if (dp->diag_enable_failed && !dp->diag_first_tx_timeout_logged) {
+		dev_warn(&dev->dev,
+			 "diag first TX timeout after enable failure queue=%u txqueue=%u fast_left=%d stopped=%d\n",
+			 skb_queue_len(&dp->txq), txqueue, dp->fast_left,
+			 netif_queue_stopped(dev));
+		dp->diag_first_tx_timeout_logged = true;
+	}
+#endif
 	netdev_warn(dev, "TX timeout\n");
 	dev->stats.tx_errors++;
 	netif_wake_queue(dev);
@@ -491,6 +667,28 @@ static bool is_scsilink(struct scsi_device *sdev)
 	       !memcmp(sdev->model,  SCSILINK_MODEL,  sizeof(SCSILINK_MODEL)  - 1);
 }
 
+/* Is this DaynaPORT reached through a USB SCSI bridge (usb-storage)?  Such
+ * bridges cap every SCSI transfer at their MSC endpoint buffer (512 bytes on
+ * BlueSCSI), so the firmware splits frames larger than that across multiple
+ * READ(6)/WRITE(6)s and this driver must reassemble / split accordingly (see
+ * the chunking constants in daynaport.h).  Native SCSI -- a real DaynaPORT, or
+ * an emulator behind a PCI SCSI HBA -- never chunks and keeps the classic
+ * protocol.  usb-storage attaches its SCSI host to a usb_interface, so walking
+ * up from the scsi_device's node lands on the "usb" bus; the bus-name check is
+ * deliberately header-free (the usb_bus_type symbol is not in every kernel's
+ * exported headers). */
+static bool scsilink_on_usb(struct scsi_device *sdev)
+{
+	struct device *d = &sdev->sdev_gendev;
+
+	while (d) {
+		if (d->bus && d->bus->name && !strcmp(d->bus->name, "usb"))
+			return true;
+		d = d->parent;
+	}
+	return false;
+}
+
 static int scsilink_probe(struct scsi_device *sdev)
 {
 	struct device *gendev = &sdev->sdev_gendev;
@@ -515,12 +713,24 @@ static int scsilink_probe(struct scsi_device *sdev)
 	dp = netdev_priv(dev);
 	dp->sdev = sdev;
 	dp->dev  = dev;
+	dp->usb_bridge = scsilink_on_usb(sdev);
+	dp->rreasm_len = 0;
 	skb_queue_head_init(&dp->txq);
 	init_waitqueue_head(&dp->wq);
+#if SCSILINK_DIAG
+	dp->diag_enable_failed = false;
+	dp->diag_first_error_logged = false;
+	dp->diag_first_xmit_logged = false;
+	dp->diag_first_rx_poll_logged = false;
+	dp->diag_first_rx_parse_error_logged = false;
+	dp->diag_first_tx_timeout_logged = false;
+	dp->diag_enable_result = 0;
+#endif
 
 	dp->rbuf = kmalloc(SCSILINK_RBUF_LEN, GFP_KERNEL);
 	dp->tbuf = kmalloc(SCSILINK_TBUF_LEN, GFP_KERNEL);
-	if (!dp->rbuf || !dp->tbuf) {
+	dp->rreasm = kmalloc(SCSILINK_RX_MAXREC, GFP_KERNEL);
+	if (!dp->rbuf || !dp->tbuf || !dp->rreasm) {
 		err = -ENOMEM;
 		goto free_bufs;
 	}
@@ -531,29 +741,74 @@ static int scsilink_probe(struct scsi_device *sdev)
 	/* Bring the adapter up: ENABLE (0x0E), wait the required ~0.5s settle,
 	 * then read the MAC + stats (0x09).  Enable once here, not per open. */
 	daynaport_cdb6(cdb, SCSILINK_CMD_ENABLE, 0, SCSILINK_ENABLE_FLAG);
+#if SCSILINK_DIAG
+	dev_warn(gendev,
+		 "diag enable cdb=%02x %02x %02x %02x %02x %02x\n",
+		 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
+#endif
 	err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, NULL, 0);
-	if (err)
+#if SCSILINK_DIAG
+	scsilink_log_result(gendev, "diag enable result", err);
+	dp->diag_enable_result = err;
+#endif
+	if (err) {
+#if SCSILINK_DIAG
+		dp->diag_enable_failed = true;
+#endif
 		dev_warn(gendev, "scsilink: enable failed (0x%x)\n", err);
+		dev_warn(gendev,
+			 "diag enable failure will keep watching for first transport error and USB reset churn\n");
+		msleep(500);
+		err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, NULL, 0);
+#if SCSILINK_DIAG
+		scsilink_log_result(gendev, "diag enable retry result", err);
+#endif
+		if (err) {
+			dev_err(gendev,
+				"scsilink: enable retry failed (0x%x); not registering netdev\n",
+				err);
+			err = -EIO;
+			goto free_bufs;
+		}
+#if SCSILINK_DIAG
+		dp->diag_enable_failed = false;
+		dev_warn(gendev,
+			 "diag enable retry succeeded; clearing failed-enable latch\n");
+#endif
+	}
 	msleep(500);
 
 	daynaport_cdb6(cdb, SCSILINK_CMD_STATS, SCSILINK_STATS_LEN, 0);
+#if SCSILINK_DIAG
+	dev_warn(gendev,
+		 "diag stats cdb=%02x %02x %02x %02x %02x %02x\n",
+		 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5]);
+#endif
 	err = scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf, SCSILINK_STATS_LEN);
+#if SCSILINK_DIAG
+	scsilink_log_result(gendev, "diag stats result", err);
+#endif
 	if (err) {
 		dev_err(gendev, "scsilink: MAC read failed (0x%x)\n", err);
 		err = -EIO;
 		goto free_bufs;
 	}
 	eth_hw_addr_set(dev, dp->rbuf);		/* first 6 bytes = MAC */
+#if SCSILINK_DIAG
+	dev_info(gendev, "diag stats MAC=%pM\n", dp->rbuf);
+#endif
 
 	err = register_netdev(dev);
 	if (err)
 		goto free_bufs;
 
 	dev_set_drvdata(gendev, dp);
-	netdev_info(dev, "DaynaPORT SCSI/Link, MAC %pM\n", dev->dev_addr);
+	netdev_info(dev, "DaynaPORT SCSI/Link, MAC %pM%s\n", dev->dev_addr,
+		    dp->usb_bridge ? ", USB bridge (chunked RX/TX)" : "");
 	return 0;
 
 free_bufs:
+	kfree(dp->rreasm);
 	kfree(dp->rbuf);
 	kfree(dp->tbuf);
 	free_netdev(dev);
@@ -568,6 +823,7 @@ static void scsilink_remove(struct scsi_device *sdev)
 	struct net_device *dev = dp->dev;
 
 	unregister_netdev(dev);		/* runs ndo_stop: kthread_stop + txq purge */
+	kfree(dp->rreasm);
 	kfree(dp->rbuf);
 	kfree(dp->tbuf);
 	free_netdev(dev);		/* frees dp (it is netdev_priv) */
@@ -582,7 +838,7 @@ static void scsilink_remove(struct scsi_device *sdev)
 
 static struct scsi_driver scsilink_template = {
 	.gendrv = {
-		.name	= "scsilink",
+		.name	= SCSILINK_MODULE_NAME,
 		.owner	= THIS_MODULE,
 	},
 	.probe	= scsilink_probe,
@@ -602,7 +858,9 @@ static void __exit scsilink_exit(void)
 module_init(scsilink_init);
 module_exit(scsilink_exit);
 
-MODULE_DESCRIPTION("DaynaPORT SCSI/Link Ethernet driver");
+MODULE_DESCRIPTION(SCSILINK_MODULE_DESCRIPTION);
 MODULE_AUTHOR("Jeff Flitton <jeff@flitton.dev>");
 MODULE_LICENSE("GPL");
+#if !defined(SCSILINK_NO_ALIAS) || !SCSILINK_NO_ALIAS
 MODULE_ALIAS_SCSI_DEVICE(TYPE_PROCESSOR);
+#endif
