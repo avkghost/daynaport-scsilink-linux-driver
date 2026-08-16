@@ -109,6 +109,8 @@ when `dp->usb_bridge` is set).
 | native down | | | | | | regression |
 | bridge block read | RX | 2.73 | | | | reference: `dd if=/dev/sdb of=/dev/zero bs=1M count=10` via raw-bridge to Jaz drive = 341 kB/s. ~5x the WiFi download (0.53) -> bridge/USB path has headroom; RM2 WiFi inbound is the cap for network traffic. Post-full-reboot re-run: 374 kB/s (3.0 Mbit/s). |
 | bridge block write | TX | 2.62 | | | | reference: `dd if=/dev/zero of=./test.bin bs=1M count=10 oflag=direct` on Jaz-mounted fs via raw-bridge = 327 kB/s. Symmetric with read (341) -> USB MSC path ~2.6-2.7 Mbps both ways. Post-full-reboot re-run on `/dev/sdb`: 329 kB/s. |
+| 4096 read | RX | 5.35 | | | | fw `Aug 16 01:17` (MSC buffer 4096). `dd if=/dev/sdf of=/dev/null bs=1M count=10 iflag=direct,sync` = 669 kB/s. ~2x the 512-byte-chunk era -> read was USB-chunk-bound, now approaching the Jaz read ceiling / USB wire limit. |
+| 4096 write | TX | 2.44 | | | | fw `Aug 16 01:17`. `dd if=/dev/zero of=/dev/sdf bs=1M count=10 oflag=direct` = 305 kB/s; re-run via mounted fs = 311 kB/s. Unchanged from 512-era (327-329) -> write is drive-bound (Jaz SCSI write ceiling), not USB. |
 
 ## 7. MSC buffer bump (4096 B) — status
 
