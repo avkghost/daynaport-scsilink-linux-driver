@@ -1,7 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+ *   Original linux-2.4 driver.
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   USB-bridge (chunked) support and improvements.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
 /*
  * scsilink.c - DaynaPORT SCSI/Link Ethernet driver for Linux 2.4.x
  *
- * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
  *
  * A SCSI upper-level device driver that binds to a DaynaPORT SCSI/Link Ethernet
  * adapter (as emulated by BlueSCSI V2 / ZuluSCSI / PiSCSI) and presents it to

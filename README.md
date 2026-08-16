@@ -98,3 +98,18 @@ The remote `origin/multi-kernel` is obsolete.
 ## License
 
 GPLv2 — see [`COPYING`](COPYING).
+
+## Copyright / Trademarks
+
+Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev> — the original Linux
+drivers (`linux-7.0` / `linux-2.4` / `linux-2.0`) and the shared protocol core.
+Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com> — USB-bridge
+(chunked) support, the diagnostic build variant, and subsequent improvements.
+
+This project is a reimplementation of a driver for the DaynaPORT SCSI/Link
+adapter (Dayna Communications, Inc.).  DaynaPORT and Dayna are trademarks of
+Dayna Communications, Inc.  This project is not affiliated with Dayna
+Communications, Inc.
+
+All source files are licensed under GPL-2.0 (see `COPYING`); each carries an
+`SPDX-License-Identifier: GPL-2.0` marker.

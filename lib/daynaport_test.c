@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
+ * Copyright (C) 2026 Jeff Flitton <jeff@flitton.dev>
+ *   Original driver and shared protocol core.
+ * Copyright (C) 2026 Andrei Kazialetski <andrei.kazialetski@gmail.com>
+ *   USB-bridge (chunked) support and improvements.
+ *
+ * DaynaPORT and Dayna are trademarks of Dayna Communications, Inc.
+ */
+/*
  * daynaport_test.c - host-side unit tests for the shared DaynaPORT protocol
  *                    core in daynaport.h.
  *
