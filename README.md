@@ -41,6 +41,39 @@ How each driver tunes this — poll-cadence knobs, the TX/RX arbitration limit, 
 whether parameters are writable at runtime — lives in the per-kernel README, since
 it depends on what each era's kernel allows.
 
+## BlueSCSI bridge mode and chunked transfers
+
+BlueSCSI V2's "DaynaPORT" is a **Pico-W-based Wi-Fi bridge**, not a wired NIC:
+it presents the SCSI/Link processor device on the SCSI bus and bridges Ethernet
+frames at layer 2, so the *Linux host* owns the IP stack and talks to the adapter
+over ordinary SCSI commands.  It can be reached two ways:
+
+- **Native SCSI — no chunking.**  Attached over the classic SCSI ribbon (or via
+  PiSCSI on a PCI HBA), the device honours multi-frame READ(6)s up to `rx_req_len`
+  and takes a whole frame in a single WRITE(6).  Transfers are never chunked.
+- **USB MSC bridge — chunked.**  Reached through BlueSCSI's USB Mass-Storage
+  device, every SCSI transfer is capped at the bridge's 512-byte endpoint buffer,
+  so frames larger than one transfer are split across several commands.  This is
+  the "USB bridge" mode, enabled by `usb_bridge=1` on the 2.0/2.4 drivers and
+  auto-detected on 7.x (it walks the SCSI device's parent bus chain looking for a
+  USB bus).
+
+Chunking uses the `0x20` flag in both directions:
+
+- **RX:** one frame record per READ(6).  A record whose 4-byte flag field has
+  bit `0x20` set is a *continuation* of a frame; the flag-clear record is the
+  end.  Each record's 2-byte length covers *that chunk only*, so
+  `daynaport_rx_chunk()` (in `lib/daynaport.h`) reassembles the full frame —
+  which still ends in the usual 4-byte FCS.
+- **TX:** a frame goes out as several WRITE(6)s, each at most 506 bytes
+  (`SCSILINK_TX_CHUNK`), every chunk except the last carrying flag `0x20` in
+  CDB[5]; the bridge reassembles and transmits when the flag-clear final chunk
+  arrives.  A zero-length WRITE(6) aborts a partially-sent chain.
+
+The chunked path is what the [`reference/benchmark.md`](reference/benchmark.md)
+runbook measures; the protocol details live in
+[`reference/daynaport.md`](reference/daynaport.md).
+
 ## Supported kernels
 
 | Kernel target | Directory                |
