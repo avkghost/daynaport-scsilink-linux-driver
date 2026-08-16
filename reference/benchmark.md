@@ -103,7 +103,9 @@ when `dp->usb_bridge` is set).
 
 | Run | Direction | Mbit/s | reads/s | empty/256 | frames/256 | notes |
 |-----|-----------|--------|---------|-----------|------------|-------|
-| pre-Phase4 down | | | | | | ~0.5 expected |
-| post-Phase4 down | | | | | | |
-| post-Phase4 up | | | | | | |
+| pre-Phase4 down | | | | | | not captured (module swapped before measurement) |
+| post-Phase4 down | RX | 0.53 | 70-85 burst / 9-40 idle | 1-31 burst | 225-255 burst (0.87-0.99/read) | fw `Aug 16 00:07` (debug gated), console clean; unchanged from 0.52 with flood -> UART log flood is NOT the cap. Burst reads/s ~70-85 = device round-trip bound; read-path ceiling ~70-85 x ~1500 B ~ 1 Mbps. |
+| post-Phase4 up | TX | 1.19 | | | | ~2.2x download; RM2 RX path (bridge READ/1600B) more constrained than TX |
 | native down | | | | | | regression |
+| bridge block read | RX | 2.73 | | | | reference: `dd if=/dev/sdb of=/dev/zero bs=1M count=10` via raw-bridge to Jaz drive = 341 kB/s. ~5x the WiFi download (0.53) -> bridge/USB path has headroom; RM2 WiFi inbound is the cap for network traffic. Post-full-reboot re-run: 374 kB/s (3.0 Mbit/s) |
+| bridge block write | TX | 2.62 | | | | reference: `dd if=/dev/zero of=./test.bin bs=1M count=10 oflag=direct` on Jaz-mounted fs via raw-bridge = 327 kB/s. Symmetric with read (341) -> USB MSC path ~2.6-2.7 Mbps both ways. Post-full-reboot re-run on `/dev/sdb`: 329 kB/s |

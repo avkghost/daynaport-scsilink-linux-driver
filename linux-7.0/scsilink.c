@@ -397,13 +397,15 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 
 	if (dp->usb_bridge) {
 		/* USB MSC bridge: each READ(6) is capped at the bridge's endpoint
-		 * buffer (512 bytes), so the firmware serves exactly one frame record
-		 * per READ and splits large frames across several.  Issue back-to-back
-		 * READs, feeding each record to the chunk reassembler, until a frame
-		 * completes or the device returns empty.  A frame spans at most
-		 * ceil(1518/506) = 3 READs, so this cannot spin on the device.  `reasm`
-		 * accumulates each chunk's payload length (read off this response's
-		 * header) so the chunk diagnostic can report the reassembled size. */
+		 * buffer (CFG_TUD_MSC_EP_BUFSIZE, 4096 bytes in current firmware), so
+		 * the firmware serves exactly one frame record per READ and splits
+		 * large frames across several.  Issue back-to-back READs, feeding each
+		 * record to the chunk reassembler, until a frame completes or the
+		 * device returns empty.  A frame spans at most ceil(1518/4090) = 1
+		 * READ in current firmware (was 3 READs at 512 bytes), so this cannot
+		 * spin on the device.  `reasm` accumulates each chunk's payload length
+		 * (read off this response's header) so the chunk diagnostic can report
+		 * the reassembled size. */
 		int chunks = 0, reasm = 0;
 
 		for (;;) {
