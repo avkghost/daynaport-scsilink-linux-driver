@@ -84,6 +84,30 @@ static void daynaport_cdb6(unsigned char *cdb, unsigned char op,
 }
 
 /*
+ * Build the RECV (READ(6)) CDB with the SCSI READ(6) RELative ADdRess bit
+ * (cdb[1] bit 0x02) set.  The kernel's LSI53C1030 SPI host driver
+ * (drivers/message/fusion/mptscsih.c) has an errata check that fires on every
+ * `READ_6` with cdb[1] bit 0x02 clear whose actual transfer count differs from
+ * the requested buffer length.  DaynaPORT RECV reads are inherently
+ * variable-length (an empty poll returns only the 6-byte header), so almost
+ * every read underruns relative to the request -> the HBA flags each one
+ * DID_SOFT_ERROR and floods the log with "Errata on LSI53C1030 occurred" lines,
+ * which both pegs a CPU and serializes the shared MPT host lock (stalling all
+ * other SCSI I/O).  Setting RELADR makes the read fall through to the errata's
+ * generic underrun path (which only errors if xfer_cnt < underflow; DaynaPORT
+ * reports underflow == 0, so no error).  RELADR is a block-addressing hint that
+ * a non-block DaynaPORT ignores, and it clears the exact predicate the HBA
+ * errata uses, so the variable-length reads no longer trip it.  Only the RECV
+ * READ needs this -- the 6-byte SEND/STATS/ENABLE commands never underrun, so
+ * they keep the standard cdb[1]==0.
+ */
+static void daynaport_cdb6_recv(unsigned char *cdb, int len, unsigned char flag)
+{
+	daynaport_cdb6(cdb, SCSILINK_CMD_RECV, len, flag);
+	cdb[1] |= 0x02;		/* RELADR: steer clear of the LSI53C1030 read-underrun errata */
+}
+
+/*
  * Per-frame delivery callback.  daynaport_rx_parse() calls this once for each
  * good frame, with the FCS already stripped; ctx is passed through untouched so
  * the caller can recover its per-interface state.

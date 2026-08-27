@@ -1,5 +1,36 @@
 DaynaPORT SCSI/Link Linux 7.x driver -- change history
 
+0.6  2026-08-27
+     - Native-SCSI RX: apply the "skip the poll interval sleep while fast"
+       optimization to the native path, not just the USB bridge.  Previously the
+       poll kthread slept poll0_ms/poll_ms between every read whose previous read
+       came back empty, even while the fast/idle backoff held us fast.  A bursty
+       inbound stream (ping flood, download) alternates full/empty reads, so that
+       sleep made the loop miss the next burst and drop to a few tens of reads/s
+       (~0.2 frames/read).  The fast-skip now applies to both modes: while the
+       backoff holds us fast (fast_hold polls after the last to-us frame), poll
+       back-to-back so a saturated input drains at bus speed; fast_left relaxes
+       the loop to the idle interval once the link quiets.
+
+0.5  2026-08-27
+     - LSI53C1030 SPI errata workaround on the RECV (READ(6)) path.  The MPT host
+       driver (mptscsih.c) treats every variable-length DaynaPORT READ as a data
+       underrun (empty polls return only the 6-byte header vs the 16384-byte
+       request) and, for READ_6 with cdb[1] bit 0x02 clear on an SPI bus, flags
+       each one DID_SOFT_ERROR and floods the log with "Errata on LSI53C1030
+       occurred" lines.  That pegs a CPU and serializes the shared MPT host lock,
+       stalling all other SCSI I/O (and dropping RX frames).  The RECV read now
+       sets the READ(6) RELative ADdRess bit (cdb[1] |= 0x02) so the command
+       falls through to the HBA's generic underrun path (underflow == 0 on a
+       DaynaPORT, so no error) -- variable-length reads no longer trip the
+       errata.  SEND/STATS/ENABLE are unaffected.
+     - Native-SCSI RX batching: new `rx_req_len_native` param (default 16384).
+       With the companion BlueSCSI change (blind-mode READ no longer hard-stops
+       at 2 frames and skips the 75/300us Mac-timing sleeps), a native READ packs
+       ~10 frames and cuts SCSI round-trips ~5x.  The existing `rx_req_len`
+       (default stays 4096) remains the USB-bridge request size, since the tinyusb
+       MSC endpoint caps transfers at 512 B and a large allocation there is waste.
+
 0.4  2026-08-15
      - USB bridge mode: skip the RX poll's interval sleep while the fast/idle
        backoff holds the fast rate.  Behind the bridge the device serves one

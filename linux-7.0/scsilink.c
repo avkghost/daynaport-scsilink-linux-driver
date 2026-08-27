@@ -87,18 +87,32 @@
  * and ZuluSCSI are both based on SCSI2SD: in blind mode (cdb[5]=0xC0) the
  * firmware packs frames into one response until
  * "total + DAYNAPORT_SCSI_PACKET_MAX + 6 > size" (network.c,
- * DAYNAPORT_SCSI_PACKET_MAX = 1524), then hard-stops at 2 frames on a bus-hold
- * guard; 4096 leaves room for
- * that 2-frame batch.  The floor matters: below ~1530 the firmware cannot pack
- * even one max-size frame, so RX would silently stall -- hence
- * SCSILINK_RX_REQ_MIN.  The ceiling is SCSILINK_RBUF_LEN (requesting more than
- * the buffer is incoherent). */
-#define SCSILINK_RX_REQ		4096	/* default rx_req_len, bytes */
+ * DAYNAPORT_SCSI_PACKET_MAX = 1524), bounded by the READ(6) transfer length.
+ * 
+ * There are two READ paths with different batch optima:
+ *  - USB-bridge mode: transfers are capped at the tinyusb MSC endpoint buffer
+ *    (512 bytes on the bridge) and the firmware serves one record per READ.  A
+ *    large allocation is pure waste (and would over-allocate a 16K DMA buffer
+ *    per poll that the bridge can never fill), so keep the default request small
+ *    at SCSILINK_RX_REQ (4096) here.
+ *  - Native SCSI (real DaynaPORT / SCSI2SD-family behind an HBA): the firmware
+ *    packs as many frames as fit the requested length (up to ~1524 bytes each);
+ *    the old hard 2-frame guard and the 75/300us Mac-timing sleeps are now
+ *    skipped in blind mode (see BlueSCSI network.c), so a 16384-byte request
+ *    packs ~10 max-size frames per READ and cuts SCSI round-trips ~5x.  The
+ *    native path uses the separate rx_req_len_native / SCSILINK_RX_REQ_NATIVE.
+ *
+ * The floor matters for both: below ~1530 the firmware cannot pack even one
+ * max-size frame, so RX would silently stall -- hence SCSILINK_RX_REQ_MIN.  The
+ * ceiling is SCSILINK_RBUF_LEN (requesting more than the buffer is incoherent). */
+#define SCSILINK_RX_REQ		4096	/* default rx_req_len, bytes (USB bridge) */
+#define SCSILINK_RX_REQ_NATIVE	16384	/* default rx_req_len_native, bytes (native SCSI) */
 #define SCSILINK_RX_REQ_MIN	2048	/* floor: >= one full frame + pack overhead */
 
 /* RX SCSI transfer buffer.  Sized generously to hold a large multi-frame
  * response.  We never assume how much the device returns: a batch is a
- * variable-length run of frames (up to the firmware's 2-frame cap) and we do not
+ * variable-length run of frames (up to what the READ(6) length we request can
+ * hold -- ~10 max-size frames at rx_req_len_native=16384) and we do not
  * trust the device's length/flag fields to bound it.  The poll zeroes this
  * WHOLE buffer before each READ so a zero-length terminator always lands after
  * the data (however much arrives), and daynaport_rx_parse() walks records
@@ -173,8 +187,45 @@ static const struct kernel_param_ops scsilink_rx_req_len_ops = {
 };
 module_param_cb(rx_req_len, &scsilink_rx_req_len_ops, &rx_req_len, 0644);
 MODULE_PARM_DESC(rx_req_len,
-	"READ request length in bytes; device may cap or ignore it "
-	"(default 4096, clamped to [2048, 16384])");
+	"READ request length in bytes (USB-bridge path; tinyusb endpoint caps "
+	"transfers at 512B, so a large value here is waste); device may cap or "
+	"ignore it (default 4096, clamped to [2048, 16384])");
+
+/* Native-SCSI READ-request length.  This is the allocation length placed in the
+ * READ(6) CDB for the NON-bridge path, where BlueSCSI packs as many frames as
+ * fit the request (see SCSILINK_RX_REQ_NATIVE).  Kept separate from rx_req_len
+ * so the USB-bridge default stays small (tinyusb 512-byte endpoint) while native
+ * SCSI batches ~10 frames per READ.  Runtime-writable; clamped to
+ * [SCSILINK_RX_REQ_MIN, SCSILINK_RBUF_LEN]. */
+static int rx_req_len_native = SCSILINK_RX_REQ_NATIVE;
+
+static int scsilink_set_rx_req_len_native(const char *val,
+					  const struct kernel_param *kp)
+{
+	int n, c, ret;
+
+	ret = kstrtoint(val, 0, &n);
+	if (ret)
+		return ret;
+
+	c = clamp(n, SCSILINK_RX_REQ_MIN, SCSILINK_RBUF_LEN);
+	if (c != n)
+		pr_warn("scsilink: rx_req_len_native %d out of [%d, %d]; using %d\n",
+			n, SCSILINK_RX_REQ_MIN, SCSILINK_RBUF_LEN, c);
+	rx_req_len_native = c;
+	return 0;
+}
+
+static const struct kernel_param_ops scsilink_rx_req_len_native_ops = {
+	.set = scsilink_set_rx_req_len_native,
+	.get = param_get_int,
+};
+module_param_cb(rx_req_len_native, &scsilink_rx_req_len_native_ops,
+		&rx_req_len_native, 0644);
+MODULE_PARM_DESC(rx_req_len_native,
+	"READ request length in bytes (native-SCSI path; BlueSCSI packs ~10 "
+	"frames per READ at 16384); device may cap or ignore it "
+	"(default 16384, clamped to [2048, 16384])");
 
 /* TX fairness knob: the maximum number of frames to WRITE before the poll loop
  * yields the device's single command slot to one RX poll.  Larger favors upload
@@ -405,8 +456,7 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 		 * Ethernet MTU), the firmware streams them across multiple READs
 		 * using the chunk flag — but with multi-frame batching the common
 		 * case is 2+ frames per READ, cutting SCSI round-trips ~50%. */
-		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, rx_req_len,
-			       SCSILINK_RECV_FLAG);
+		daynaport_cdb6_recv(cdb, rx_req_len, SCSILINK_RECV_FLAG);
 		scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf,
 			      SCSILINK_RBUF_LEN);
 
@@ -414,8 +464,7 @@ static int scsilink_rx_poll(struct scsilink *dp, int *ucast)
 					 scsilink_deliver, dp, &errors, ucast,
 					 &rxdiag);
 	} else {
-		daynaport_cdb6(cdb, SCSILINK_CMD_RECV, rx_req_len,
-			       SCSILINK_RECV_FLAG);
+		daynaport_cdb6_recv(cdb, rx_req_len_native, SCSILINK_RECV_FLAG);
 		scsilink_scsi(dp, cdb, REQ_OP_DRV_IN, dp->rbuf,
 			      SCSILINK_RBUF_LEN);
 
@@ -577,8 +626,13 @@ static int scsilink_poll_thread(void *arg)
 		 * polls after the last unicast), skip the sleep entirely: the
 		 * synchronous READ blocks until the device has a record ready, and the
 		 * hold counter relaxes us back to the idle interval once the link goes
-		 * quiet. */
-		if (!rx_hot && !(dp->usb_bridge && fast)) {
+		 * quiet.  This fast-skip applies to BOTH the USB bridge and native SCSI:
+		 * a bursty inbound stream (e.g. a ping flood) alternates full/empty
+		 * reads, and sleeping on every empty read (even at poll0_ms) makes us
+		 * miss the next burst and drop to a few tens of reads/sec -- riding the
+		 * fast backoff straight through the gaps keeps us polling back-to-back
+		 * so a saturated input is drained at bus speed. */
+		if (!rx_hot && !fast) {
 			int ms = fast ? poll0_ms : poll_ms;
 			unsigned long to = max_t(unsigned long, msecs_to_jiffies(ms), 1);
 

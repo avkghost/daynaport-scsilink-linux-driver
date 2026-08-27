@@ -71,22 +71,32 @@ On 7.x they are all **writable at runtime** as well as settable at load — the 
 loop re-reads them live each cycle:
 
 ```sh
-modprobe scsilink poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 tx_burst=16   # at load (defaults shown)
+modprobe scsilink poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 rx_req_len_native=16384 tx_burst=16   # at load (defaults shown)
 echo 5 > /sys/module/scsilink/parameters/poll0_ms       # live; takes effect next poll
 ```
 
-| Param        | Meaning                                                          |
-|--------------|------------------------------------------------------------------|
-| `poll_ms`    | idle interval — between empty READs when no data is waiting (ms)  |
-| `poll0_ms`   | fast interval — between empty READs during the post-activity hold (ms) |
-| `fast_hold`  | empty polls to stay at the fast rate before relaxing to idle      |
-| `rx_req_len` | bytes requested per READ; the device may cap or ignore it (2048–16384) |
-| `tx_burst`   | max frames to send before yielding to one RX poll (1–16)         |
-| `debug`      | trace bitmask: 1=RX read stats, 2=Dayna trace, 4=per-command CDB/result trace (0=off, the default) |
+| Param               | Meaning                                                          |
+|---------------------|------------------------------------------------------------------|
+| `poll_ms`           | idle interval — between empty READs when no data is waiting (ms)  |
+| `poll0_ms`          | fast interval — between empty READs during the post-activity hold (ms) |
+| `fast_hold`         | empty polls to stay at the fast rate before relaxing to idle      |
+| `rx_req_len`        | **USB-bridge** path: bytes requested per READ.  The tinyusb MSC endpoint caps transfers at 512 B, so this stays small (default 4096). |
+| `rx_req_len_native` | **Native-SCSI** path: bytes requested per READ.  BlueSCSI packs as many frames as fit, so 16384 packs ~10 frames/READ and cuts round-trips ~5x (default 16384). |
+| `tx_burst`          | max frames to send before yielding to one RX poll (1–16)         |
+| `debug`             | trace bitmask: 1=RX read stats, 2=Dayna trace, 4=per-command CDB/result trace (0=off, the default) |
 
-Measured on my AMD A10-7700K test rig: 1 MByte/sec up and down. For this system,
-the defaults are already near-optimal — the knobs are mainly for characterization
-or much slower hosts.
+Both `rx_req_len` and `rx_req_len_native` are clamped to [2048, 16384].  On a native
+SCSI link, `rx_req_len_native` is the throughput lever (with the BlueSCSI-side
+blind-mode batch change); the USB-bridge `rx_req_len` is deliberately left small
+because a large allocation is pure waste behind the 512-byte endpoint.
+
+Measured on a native LSI53C1030 (Fusion-MPT SPI) HBA driving a BlueSCSI Ultra as a
+DaynaPORT target: ~5.1 Mbit/s down / ~4.6 Mbit/s up, with zero loss, once
+`rx_req_len_native=16384` (packs ~8-10 frames/READ) and the native fast-skip are in
+place.  That figure is queue-fill limited (WiFi ingress into the adapter's 20-frame
+inbound queue), not polling limited — both the fast small-batch and slow large-batch
+regimes land at ~5 Mbit/s.  On a classic polled Mac/old-Pipe path the defaults are
+near-optimal; the knobs are mainly for characterization or much slower hosts.
 
 ## Diagnostics
 
