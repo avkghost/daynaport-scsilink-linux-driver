@@ -1,5 +1,16 @@
 DaynaPORT SCSI/Link Linux driver -- change history
 
+0.4  2026-08-27
+     - READ(6): set the RELADR bit (cdb[1]|=0x02) via the shared
+       daynaport_cdb6_recv() so variable-length RECV reads no longer trip the
+       LSI53C1030 SPI read-underrun errata (DID_SOFT_ERROR + log flood on an
+       empty poll).  Only the 6-byte SEND/STATS/ENABLE commands keep cdb[1]==0.
+     - Split the READ-request length: new rx_req_len_native (default 16384,
+       clamped to [2048, 16384]) for the native-SCSI path -- BlueSCSI in blind
+       mode packs ~10 max-size frames per READ, cutting SCSI round-trips ~5x.
+       The USB-bridge rx_req_len stays at 4096 (tinyusb 512-byte endpoint;
+       a large allocation there is pure waste).
+
 0.3  2026-08-15
      - USB bridge mode (new usb_bridge module parameter, default off): when the
        DaynaPORT sits behind a USB-SCSI bridge (512-byte endpoint cap, e.g.

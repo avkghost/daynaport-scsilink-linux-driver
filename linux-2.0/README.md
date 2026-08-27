@@ -40,17 +40,18 @@ On 2.0 they are set at load time only — module parameters are not writable at
 runtime:
 
 ```sh
-insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 usb_bridge=0   # defaults shown
+insmod scsilink.o poll_ms=80 poll0_ms=20 fast_hold=16 rx_req_len=4096 rx_req_len_native=16384 usb_bridge=0   # defaults shown
 ```
 
-| Param        | Meaning                                                          |
-|--------------|------------------------------------------------------------------|
-| `poll_ms`    | idle interval — between empty READs when no data is waiting (ms)  |
-| `poll0_ms`   | fast interval — between empty READs during the post-activity hold (ms) |
-| `fast_hold`  | empty polls to stay at the fast rate before relaxing to idle      |
-| `rx_req_len` | bytes requested per READ; the device may cap or ignore it (2048–16384) |
-| `usb_bridge` | USB MSC bridge mode: chunked RX/TX for a 512-byte endpoint cap (0=off, the default) |
-| `debug`      | log per-READ RX stats every 256 reads (0=off, the default)        |
+| Param               | Meaning                                                          |
+|---------------------|------------------------------------------------------------------|
+| `poll_ms`           | idle interval — between empty READs when no data is waiting (ms)  |
+| `poll0_ms`          | fast interval — between empty READs during the post-activity hold (ms) |
+| `fast_hold`         | empty polls to stay at the fast rate before relaxing to idle      |
+| `rx_req_len`        | **USB-bridge** path: bytes requested per READ (default 4096).  The tinyusb MSC endpoint caps transfers at 512 B, so a large value here is pure waste. |
+| `rx_req_len_native` | **Native-SCSI** path: bytes requested per READ.  BlueSCSI in blind mode packs as many frames as fit, so 16384 packs ~10 max-size frames/READ and cuts SCSI round-trips ~5x (default 16384, 2048–16384). |
+| `usb_bridge`        | USB MSC bridge mode: chunked RX/TX for a 512-byte endpoint cap (0=off, the default) |
+| `debug`             | log per-READ RX stats every 256 reads (0=off, the default)        |
 
 **USB bridge mode (`usb_bridge=1`).** A USB-SCSI bridge (e.g. usb-storage
 behind BlueSCSI's DaynaPORT bridge target) caps every SCSI transfer at its

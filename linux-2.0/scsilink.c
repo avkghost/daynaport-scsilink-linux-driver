@@ -74,19 +74,32 @@
  * shared, version-independent "daynaport.h" (included above; see
  * reference/daynaport.md).  The driver-policy tunables below stay here. */
 
-/* Default and floor for rx_req_len (below): the allocation length we put in the
- * READ CDB.  It is only a hint -- the device may return less or cap it.  BlueSCSI
- * and ZuluSCSI are both based on SCSI2SD: in blind mode (cdb[5]=0xC0) the
- * firmware packs frames into one response until
+/* Default and floor for the two READ-request lengths (below): the allocation
+ * length we put in the READ CDB.  It is only a hint -- the device may return
+ * less or cap it.  BlueSCSI and ZuluSCSI are both based on SCSI2SD: in blind
+ * mode (cdb[5]=0xC0) the firmware packs frames into one response until
  * "total + DAYNAPORT_SCSI_PACKET_MAX + 6 > size" (network.c,
- * DAYNAPORT_SCSI_PACKET_MAX = 1524), then hard-stops at 2 frames on a bus-hold
- * guard; 4096 leaves room for
- * that 2-frame batch.  The floor matters: below ~1530 the firmware cannot pack
- * even one max-size frame, so RX would silently stall -- hence
- * SCSILINK_RX_REQ_MIN.  The ceiling is SCSILINK_RBUF_LEN (requesting more than
- * the buffer is incoherent).
+ * DAYNAPORT_SCSI_PACKET_MAX = 1524), bounded by the READ(6) transfer length
+ * (the old hard 2-frame bus-hold guard and the 75/300us Mac-timing sleeps are
+ * skipped in blind mode, see BlueSCSI network.c).
+ *
+ * There are two READ paths with different batch optima:
+ *  - USB-bridge mode: transfers are capped at the tinyusb MSC endpoint buffer
+ *    (512 bytes on the bridge) and the firmware serves one record per READ.  A
+ *    large allocation is pure waste (and would over-allocate a 16K DMA buffer
+ *    per poll that the bridge can never fill), so keep the default request small
+ *    at SCSILINK_RX_REQ (4096).
+ *  - Native SCSI (real DaynaPORT / SCSI2SD-family behind an HBA): the firmware
+ *    packs as many frames as fit the requested length (up to ~1524 bytes each),
+ *    so a 16384-byte request packs ~10 max-size frames per READ and cuts SCSI
+ *    round-trips ~5x.  The native path uses the separate rx_req_len_native.
+ *
+ * The floor matters for both: below ~1530 the firmware cannot pack even one
+ * max-size frame, so RX would silently stall -- hence SCSILINK_RX_REQ_MIN.  The
+ * ceiling is SCSILINK_RBUF_LEN (requesting more than the buffer is incoherent).
  */
-#define SCSILINK_RX_REQ		4096	/* default rx_req_len, bytes */
+#define SCSILINK_RX_REQ		4096	/* default rx_req_len, bytes (USB bridge) */
+#define SCSILINK_RX_REQ_NATIVE	16384	/* default rx_req_len_native, bytes (native SCSI) */
 #define SCSILINK_RX_REQ_MIN	2048	/* floor: >= one full frame + pack overhead */
 
 /* RX SCSI transfer (DMA) buffer, and the length handed to scsi_do_cmd.  Sized
@@ -140,6 +153,14 @@ static int scsilink_poll0 = ((HZ / 50) ? (HZ / 50) : 1);	/* fast, ticks */
  * validates and clamps it to [SCSILINK_RX_REQ_MIN, SCSILINK_RBUF_LEN] so the
  * poll path can use it unguarded. */
 static int rx_req_len = SCSILINK_RX_REQ;
+
+/* Native-SCSI READ-request length.  The allocation length placed in the READ(6)
+ * CDB for the NON-bridge path, where BlueSCSI packs as many frames as fit the
+ * request (see SCSILINK_RX_REQ_NATIVE).  Kept separate from rx_req_len so the
+ * USB-bridge default stays small (tinyusb 512-byte endpoint) while native SCSI
+ * batches ~10 frames per READ.  A bare module parameter like rx_req_len; also
+ * clamped in init_module. */
+static int rx_req_len_native = SCSILINK_RX_REQ_NATIVE;
 
 /* RX diagnostics, off by default.  A bare module parameter (insmod scsilink.o
  * debug=1): when set, scsilink_rx() logs per-READ yield and rate every 256
@@ -449,8 +470,14 @@ static void scsilink_rx_kick(unsigned long arg)
 	memset(dp->rbuf, 0, SCSILINK_RBUF_LEN);
 
 	SCpnt->cmd_len = 0;
-	/* request the configured batch length (rx_req_len); the device may cap it */
-	daynaport_cdb6(cmd, SCSILINK_CMD_RECV, rx_req_len, SCSILINK_RECV_FLAG);
+	/* daynaport_cdb6_recv() sets the READ(6) RELADR bit (cdb[1]|=0x02) to steer
+	 * clear of the LSI53C1030 SPI read-underrun errata (see lib/daynaport.h);
+	 * harmless on the USB bridge (the block-addressing hint is ignored).  The
+	 * length is mode-specific: native SCSI batches ~10 frames via
+	 * rx_req_len_native, the USB bridge stays small at rx_req_len. */
+	daynaport_cdb6_recv(cmd, SCSILINK_CMD_RECV,
+			    usb_bridge ? rx_req_len : rx_req_len_native,
+			    SCSILINK_RECV_FLAG);
 
 	scsi_do_cmd(SCpnt, cmd, dp->rbuf, SCSILINK_RBUF_LEN, scsilink_recv_done,
 		    SCSILINK_TIMEOUT, SCSILINK_RETRIES);
@@ -921,10 +948,22 @@ int init_module(void)
 		rx_req_len = c;
 	}
 
+	/* Clamp the requested native READ length into [MIN, buffer] too: rx_req_len
+	 * (USB bridge) is clamped above; rx_req_len_native drives native SCSI. */
+	if (rx_req_len_native < SCSILINK_RX_REQ_MIN ||
+	    rx_req_len_native > SCSILINK_RBUF_LEN) {
+		int c = rx_req_len_native < SCSILINK_RX_REQ_MIN
+		      ? SCSILINK_RX_REQ_MIN : SCSILINK_RBUF_LEN;
+		printk("scsilink: rx_req_len_native %d out of [%d, %d]; using %d\n",
+		       rx_req_len_native, SCSILINK_RX_REQ_MIN, SCSILINK_RBUF_LEN, c);
+		rx_req_len_native = c;
+	}
+
 	printk("scsilink: poll_ms=%d (%d ticks), poll0_ms=%d (%d ticks), "
-	       "fast_hold=%d, rx_req_len=%d, usb_bridge=%d (HZ=%d)\n",
+	       "fast_hold=%d, rx_req_len=%d, rx_req_len_native=%d, "
+	       "usb_bridge=%d (HZ=%d)\n",
 	       poll_ms, scsilink_poll, poll0_ms, scsilink_poll0,
-	       fast_hold, rx_req_len, usb_bridge, HZ);
+	       fast_hold, rx_req_len, rx_req_len_native, usb_bridge, HZ);
 
 	scsilink_template.usage_count = &mod_use_count_;
 	return scsi_register_module(MODULE_SCSI_DEV, &scsilink_template);
